@@ -2243,6 +2243,7 @@
                 body && body.ddns || {},
                 componentsBody && componentsBody.components || {},
             );
+            await loadDeviceServices();
         } catch (error) {
             if (!silent) handleError(error);
         } finally {
@@ -2378,23 +2379,119 @@
                 '<div class="empty">尚未配置 AAAA 记录</div>';
             return;
         }
-        ui.ddnsRecordList.innerHTML = records.map((record) => `
+        ui.ddnsRecordList.innerHTML = records.map((record) => {
+            const managed = state.ddnsConfig?.managed_records?.includes(record.name);
+            return `
             <div class="ddns-record-row">
                 <label>
                     <span>记录名</span>
                     <input data-ddns-field="name" type="text" maxlength="253"
-                           value="${esc(record.name || "")}" placeholder="@ 或 mi6" required>
+                           value="${esc(record.name || "")}" placeholder="@ 或 mi6" required ${managed ? "readonly" : ""}>
                 </label>
                 <label>
                     <span>IPv6 后 64 位</span>
                     <input data-ddns-field="iid" type="text" maxlength="39"
                            value="${esc(record.iid || "")}"
-                           placeholder="528f:4cff:feef:dd90" required>
+                           placeholder="528f:4cff:feef:dd90" required ${managed ? "readonly" : ""}>
                 </label>
                 <button class="button danger" data-ddns-action="delete"
-                        type="button">删除</button>
-            </div>`).join("");
+                        type="button" ${managed ? "disabled" : ""}>${managed ? "设备管理" : "删除"}</button>
+            </div>`;
+        }).join("");
     }
+
+    async function loadDeviceServices() {
+        const message = $("deviceCertificateState");
+        if (location.protocol !== "https:") {
+            message.textContent = "请通过 Hub HTTPS 管理入口查看接入地址和 Token。";
+            return;
+        }
+        try {
+            const body = await api("/api/v1/device-services");
+            $("deviceHubUrl").value = body.hub_url || "";
+            $("deviceSyncUrl").value = body.hub_url ? `${body.hub_url}/api/v1/device-services/sync` : "";
+            $("deviceCertificateToken").value = body.token || "";
+            message.textContent = !body.hub_url ? "Hub HTTPS 证书尚未就绪，请检查本机证书配置。" :
+                body.ready ? `自动续期已启用 · 管理主域：${body.base_domain}` :
+                    body.configuration_error || (!body.automation_enabled ? "证书自动续期未启用。" : "请检查 DDNS 配置。");
+            const services = body.services || [];
+            const list = $("deviceServiceList");
+            const openDetails = new Set(Array.from(list.querySelectorAll("details[open]"), detail => detail.dataset.serviceKey));
+            const now = Date.now() / 1000;
+            list.innerHTML = services.map((service) => {
+                const expires = Number(service.not_after_epoch || 0);
+                const receipt = service.last_installation;
+                const installed = service.certificate_version && service.certificate_version === service.installed_version;
+                const failedInstall = receipt?.attempted_version === service.certificate_version && receipt.ok === false;
+                const certificate = !service.certificate_version ? "待签发" : expires <= now ? "证书已过期" :
+                    failedInstall ? "安装失败" : installed ? "已安装（设备报告）" : "证书就绪，待安装";
+                const management = service.disabled ? "证书管理已暂停" : !body.automation_enabled ? "自动续期未启用" :
+                    service.last_error ? Number(service.retry_at_epoch) > now ? "续期异常，等待重试" : "续期异常，待检查" :
+                    !service.certificate_version ? "等待签发" : Number(service.renew_at_epoch) <= now ? "已进入续期窗口" : "未到续期窗口";
+                const key = `${service.device_id}/${service.service_id}`;
+                const attributes = `data-device-id="${esc(service.device_id)}" data-service-id="${esc(service.service_id)}"`;
+                return `<div class="device-service-row">
+                    <div><strong>${esc({"ai-control": "手机远控", camera: "摄像头"}[service.service_id] || service.service_id)}</strong><p>${esc(service.domain)}</p></div>
+                    <div><strong>${certificate}</strong>
+                        <p><small>到期：${formatTimestamp(expires)}<br>续期起点：${formatTimestamp(service.renew_at_epoch)}</small></p>
+                        <p>${management}${service.last_error ? ` · 下次尝试：${formatTimestamp(service.retry_at_epoch)}` : ""}</p>
+                        ${service.last_error ? `<p class="error">${esc(service.last_error)}</p>` : ""}
+                        ${failedInstall ? `<p class="error">${esc(receipt.error_code || "设备未能安装当前证书")}</p>` : ""}
+                        <p><small>最近同步：${formatTimestamp(service.last_seen_epoch)}${now - Number(service.last_seen_epoch || 0) > 7200 ? " · 同步信息较旧" : ""}</small></p>
+                    </div>
+                    <div class="device-service-actions">
+                        <button type="button" class="button" data-device-action="${service.disabled ? "enable" : "disable"}" ${attributes}>${service.disabled ? "恢复证书管理" : "暂停证书管理"}</button>
+                        <details data-service-key="${esc(key)}" ${openDetails.has(key) ? "open" : ""}><summary>详情</summary>
+                            <p><small>设备 ID：${esc(service.device_id)}<br>服务 ID：${esc(service.service_id)}<br>安装回执：${receipt ? receipt.ok ? "成功" : "失败" : "尚未报告"}</small></p>
+                            <p><small>暂停仅停止证书管理，有效证书可继续使用至到期。删除移除登记并清理无其他引用的 DNS 记录，不吊销证书。</small></p>
+                            <button type="button" class="button danger" data-device-action="delete" ${attributes}>删除登记</button>
+                        </details>
+                    </div>
+                </div>`;
+            }).join("") || '<div class="empty">尚无设备接入</div>';
+            if (!$("deviceCertificateOnboarding").dataset.loaded) {
+                $("deviceCertificateOnboarding").open = services.length === 0;
+                $("deviceCertificateOnboarding").dataset.loaded = "true";
+            }
+        } catch (error) { message.textContent = error.message; }
+    }
+
+    $("reloadDeviceServices").addEventListener("click", () => loadDeviceServices());
+    $("showCertificateToken").addEventListener("click", () => {
+        const input = $("deviceCertificateToken");
+        input.type = input.type === "password" ? "text" : "password";
+        $("showCertificateToken").textContent = input.type === "password" ? "显示" : "隐藏";
+        $("showCertificateToken").setAttribute("aria-label", `${input.type === "password" ? "显示" : "隐藏"}证书管理 Token`);
+    });
+    document.querySelectorAll("[data-device-copy]").forEach((button) => {
+        button.addEventListener("click", async () => {
+            try {
+                await navigator.clipboard.writeText($(button.dataset.deviceCopy).value);
+                showToast({"deviceHubUrl": "已复制 Hub 地址", "deviceSyncUrl": "已复制同步 API URL", "deviceCertificateToken": "已复制 Token"}[button.dataset.deviceCopy]);
+            }
+            catch (error) { handleError(error); }
+        });
+    });
+    $("resetCertificateToken").addEventListener("click", async () => {
+        if (!confirm("重置后所有接入设备都需要更新 Token，继续？")) return;
+        $("resetCertificateToken").disabled = true;
+        try { await api("/api/v1/device-services/token", {method:"POST"}); await loadDeviceServices(); showToast("Token 已重置，请更新设备配置"); }
+        catch (error) { handleError(error); }
+        finally { $("resetCertificateToken").disabled = false; }
+    });
+    $("deviceServiceList").addEventListener("click", async (event) => {
+        const button = event.target.closest("[data-device-action]");
+        if (!button || button.disabled) return;
+        if (button.dataset.deviceAction === "delete" && !confirm("请先停用设备中的证书接入配置。删除将移除登记，并清理无其他引用的 DNS 记录；不会吊销已安装证书。继续？")) return;
+        button.disabled = true;
+        try {
+            await api("/api/v1/device-services/manage", {method:"POST", body:JSON.stringify({
+                device_id:button.dataset.deviceId, service_id:button.dataset.serviceId, action:button.dataset.deviceAction,
+            })});
+            await loadDdns();
+        } catch (error) { handleError(error); }
+        finally { button.disabled = false; }
+    });
 
     function addDdnsRecord(record = {}) {
         const empty = ui.ddnsRecordList.querySelector(".empty");
@@ -2467,7 +2564,10 @@
             });
             state.ddnsDirty = false;
             ui.ddnsSecretKey.value = "";
-            showToast(clearSecret ? "DNSPod SecretKey 已清除" : "DDNS 配置已保存");
+            showToast(clearSecret ? "DNSPod SecretKey 已清除" :
+                ui.ddnsEnabled.checked
+                    ? "DDNS 配置已保存，等待后台同步 DNSPod"
+                    : "DDNS 配置已保存，启用后同步 DNSPod");
             await loadDdns(true);
         } catch (error) {
             handleError(error);
@@ -2537,6 +2637,9 @@
             disabled: "守护关闭", pending: "等待检测", checking: "确认状态",
             online: config.enabled ? "服务正常" : "服务正常 · 守护关闭",
             recovering: "恢复中", waiting: "等待上线 / 重试",
+            filesystem_readonly: "电视文件系统只读",
+            capture_unavailable: "控制正常 · 无截图",
+            capture_stalled: "截图停止更新",
         };
         tvUi.tvStatus.textContent = phases[status.phase] || "等待检测";
         tvUi.tvStatus.className = `chip ${status.service_online ? "active" : "offline"}`;
@@ -2677,25 +2780,21 @@
     }
 
     function httpProxyCurlGuide() {
-        const exampleUrl = "https://www.baidu.com";
+        const exampleUrl = "http://192.168.1.28/api/click?sv=0&act=1";
         const encodedUrl = encodeURIComponent(exampleUrl);
         const target = httpProxyUrl(exampleUrl);
         return [
-            "HTTP 代理调用说明",
+            "HTTP 代理 GET 调用说明",
             "",
             "url 参数必须使用 URL 编码，再作为 Hub 接口的 url 查询参数。",
             `示例目标 URL：${exampleUrl}`,
             `编码后的 url：${encodedUrl}`,
-            "Hub 收到请求后会解码 url，并使用相同 HTTP 方法访问目标地址。",
+            "Hub 收到请求后会解码 url，并使用 GET 访问目标地址。",
+            "URL 中的 token 已使用当前代理 Token，供 Hub 验证代理访问权限。",
+            "仅当目标接口要求鉴权时才添加 Authorization，请填写目标服务的真实凭据，Hub 会将其转发给目标。",
             "",
             "GET 示例",
             `curl '${target}'`,
-            "",
-            "POST JSON 示例",
-            `curl -X POST '${target}' \\`,
-            "  -H 'Authorization: Bearer TARGET_TOKEN' \\",
-            "  -H 'Content-Type: application/json' \\",
-            "  --data '{\"enabled\":true}'",
         ].join("\n");
     }
 
@@ -4681,7 +4780,7 @@
     setInterval(() => {
         if (state.view === "voice") loadVoice(true);
         if (state.view === "qq" && !state.qqDirty) loadQq(true);
-        if (state.view === "ddns" && !state.ddnsDirty) loadDdns(true);
+        if (state.view === "ddns") loadDdns(true);
         if (state.view === "proxy" && !state.httpProxyDirty) loadHttpProxy(true);
         if (state.view === "tv") loadTv(true);
     }, 5_000);

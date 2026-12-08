@@ -22,7 +22,9 @@
 
 - [项目使用与接口](../README.md)
 - [Android 安装、后台运行与构建](../android/README.md)
+- [MI6 开发连接与新项目部署指南](deployment/mi6-development-guide.md)
 - [Web 构建](../web-src/README.md)
+- [设备本地私钥与统一证书同步](deployment/unified-device-certificates.md)
 - [集成测试入口](../tests/integration/README.md)
 - [语音控制模型与硬件可行性](voice-control-feasibility.md)
 - [MoQ 协议](moq.md)

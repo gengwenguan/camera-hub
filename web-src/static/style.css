@@ -2588,6 +2588,57 @@ textarea:focus {
     justify-content: space-between;
 }
 
+.device-service-row {
+    display: grid;
+    grid-template-columns: minmax(160px, 1fr) minmax(240px, 2fr) auto;
+    gap: 16px;
+    padding: 18px 0;
+    border-bottom: 1px solid var(--line);
+    align-items: start;
+}
+
+.device-service-row p {
+    margin: 6px 0;
+    overflow-wrap: anywhere;
+}
+
+.device-service-row small {
+    color: var(--muted);
+}
+
+.device-service-row .error {
+    color: var(--danger);
+}
+
+.device-service-actions {
+    display: grid;
+    gap: 12px;
+}
+
+.device-service-actions details {
+    max-width: 240px;
+    overflow-wrap: anywhere;
+}
+
+#deviceCertificateOnboarding {
+    margin-top: 20px;
+}
+
+.device-certificate-field {
+    display: flex;
+    gap: 8px;
+}
+
+.device-certificate-field input {
+    min-width: 0;
+    flex: 1;
+    width: 100%;
+}
+
+.device-certificate-field .button {
+    flex-shrink: 0;
+}
+
 .ddns-preview {
     padding-top: 18px;
 }
@@ -3170,6 +3221,7 @@ td.file-name {
     }
 
     .ddns-record-row,
+    .device-service-row,
     .ddns-preview-records div {
         grid-template-columns: 1fr;
     }

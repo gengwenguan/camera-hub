@@ -1,7 +1,7 @@
 use anyhow::Result;
 use camera_hub::ddns::{
-    DdnsConfigStore, DdnsConfigUpdate, DdnsPreview, DdnsPreviewRequest, DdnsPublicConfig,
-    DdnsStatus, epoch_seconds, load_status, preview_request,
+    DdnsConfig, DdnsConfigStore, DdnsConfigUpdate, DdnsPreview, DdnsPreviewRequest,
+    DdnsPublicConfig, DdnsRecordConfig, DdnsStatus, epoch_seconds, load_status, preview_request,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,13 @@ pub struct DdnsControl {
 }
 
 impl DdnsControl {
+    pub fn config(&self) -> DdnsConfig {
+        self.store.lock().unwrap().current()
+    }
+
+    pub fn sync_managed(&self, records: Vec<DdnsRecordConfig>) -> Result<()> {
+        self.store.lock().unwrap().sync_managed(records)
+    }
     pub fn load(config_path: PathBuf, status_path: PathBuf) -> Result<Self> {
         Ok(Self {
             store: Mutex::new(DdnsConfigStore::load(config_path)?),

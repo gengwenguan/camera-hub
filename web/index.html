@@ -1047,7 +1047,7 @@
                 <div class="ddns-record-heading">
                     <div>
                         <h3>AAAA 记录</h3>
-                        <small>记录必须已存在于 DNSPod；每项填写固定 IPv6 后 64 位。</small>
+                        <small>每项填写固定 IPv6 后 64 位。保存后自动创建缺失的默认线路 AAAA 记录，并同步删除从此列表移除的记录；需启用 DDNS 且进程运行中。</small>
                     </div>
                     <button class="button ghost" id="addDdnsRecord" type="button">新增记录</button>
                 </div>
@@ -1073,6 +1073,46 @@
             <div class="ddns-preview" id="ddnsPreview">
                 <div class="empty">预览后显示本机公网前缀和目标 AAAA 地址</div>
             </div>
+        </section>
+
+        <section class="panel ddns-panel" data-view="ddns" hidden>
+            <div class="panel-heading">
+                <div><p class="eyebrow">DEVICE CERTIFICATES</p><h2>设备接入与证书管理</h2></div>
+                <button type="button" class="button" id="reloadDeviceServices">刷新</button>
+            </div>
+            <p id="deviceCertificateState" role="status">等待加载</p>
+            <div id="deviceServiceList"></div>
+            <details id="deviceCertificateOnboarding">
+            <summary>接入新设备</summary>
+            <p>在设备中填写 Hub HTTPS 地址、证书管理 Token、子域名标签。程序自动登记 AAAA、申请及续期证书，私钥只保存在设备。</p>
+            <div class="ddns-config-grid">
+                <label><span>设备填写用的 Hub HTTPS 地址</span><span class="device-certificate-field"><input id="deviceHubUrl" readonly><button class="button" type="button" data-device-copy="deviceHubUrl" aria-label="复制 Hub 地址">复制</button></span></label>
+                <label><span>证书管理 Token</span><span class="device-certificate-field"><input id="deviceCertificateToken" type="password" readonly autocomplete="off"><button class="button" type="button" data-device-copy="deviceCertificateToken" aria-label="复制证书管理 Token">复制</button><button class="button" type="button" id="showCertificateToken" aria-label="显示证书管理 Token">显示</button></span></label>
+            </div>
+            <ol>
+                <li>手机进入“可选增强 → 域名与 HTTPS”；camera-rust 在设置中填写上述三项。</li>
+                <li>子域名只填一段标签，例如 phone-02 或 camera-01；同机远控可以复用 Hub 的标签。</li>
+                <li>设备须处于与 Hub 相同的公网 /64，保存后自动申请、领取、安装和报告。</li>
+            </ol>
+            <details><summary>管理 Token</summary>
+                <p>用于设备接入和证书同步。重置后需更新设备中的 Token；已安装证书仍可使用至到期。</p>
+                <button class="button danger" id="resetCertificateToken" type="button">重置证书管理 Token</button>
+            </details>
+            <details><summary>同步 API 与接入示例</summary>
+            <label><span>同步 API URL</span><span class="device-certificate-field"><input id="deviceSyncUrl" readonly><button class="button" type="button" data-device-copy="deviceSyncUrl" aria-label="复制同步 API URL">复制</button></span></label>
+            <pre>GET /api/v1/device-services/info
+Authorization: Bearer $CERTIFICATE_TOKEN
+
+POST /api/v1/device-services/sync
+Authorization: Bearer $CERTIFICATE_TOKEN
+Content-Type: application/json
+
+{"protocol_version":1,"device_id":"camera-01","service_id":"camera","domain":"camera-01.example.com","ipv6_iid":"0000:0000:0000:0101","csr_pem":"&lt;完整 PKCS#10 CSR&gt;","installed_version":null}
+
+202：按 Retry-After 重试。200：校验并安装有变化的证书链；
+下次同步报告 installed_version 和 last_installation。
+device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></details>
+            </details>
         </section>
 
         <section class="view-heading" data-view="tv" hidden>

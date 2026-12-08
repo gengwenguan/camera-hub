@@ -650,6 +650,10 @@ HTTPS/WSS 上下文，返回匹配证书包指纹的确认后才算部署成功�
 账号、缓存、配置和清理记录为 `0600`，两端启动时可恢复证书双文件写入中断。
 完整消息与版本协议见 [设备连接上的证书同步](docs/deployment/device-certificate-sync.md)。
 
+新设备优先使用 [HTTPS 与本机 CSR 同步](docs/deployment/unified-device-certificates.md)：
+DDNS 页提供独立证书管理 Token、三字段接入说明和服务管理。新通道不下发设备私钥；
+登记进入新通道的域名退出旧 WS 证书下发，未迁移设备保持兼容。
+
 认证接口：`GET /api/v1/certificates` 查看配置与状态，`PUT` 保存完整配置并立即检查，
 `POST /api/v1/certificates/check` 提交 `{}` 按阈值检查。显式提交 `{"force":true}`
 会强制申请新证书，用于部署验收；日常使用页面“立即检查”即可。
@@ -662,7 +666,7 @@ HTTPS/WSS 上下文，返回匹配证书包指纹的确认后才算部署成功�
 #### DNSPod 多设备 DDNS
 
 LinuxDeploy 适配器通过 `camera-hub worker ddns` 运行 DDNS 组件。它从指定网卡选择稳定的公网
-`/64` IPv6 地址，保留每台设备配置的后 64 位，并对账 DNSPod 中已存在的默认线路
+`/64` IPv6 地址，保留每台设备配置的后 64 位，并自动创建、更新和删除 DNSPod 默认线路
 AAAA 记录。临时、deprecated、tentative 和 DAD 失败地址不会被选中。
 
 DDNS 在 camera-hub Web 的“DDNS”页面配置。配置和状态分别保存到：
@@ -680,6 +684,17 @@ DDNS 在 camera-hub Web 的“DDNS”页面配置。配置和状态分别保存�
 对账”后会立即重新加载，无需 SSH 或重启进程。页面还可以在写入 DNSPod 前预览
 当前公网前缀和各条目标地址。
 
+在 Web 中新增、删除或重命名记录后，点击“保存”即可同步腾讯云，无需再到控制台操作。
+新增记录不存在时调用 `CreateRecord`，已有记录调用 `ModifyRecord`；移除的记录调用
+`DeleteRecord`。需要 DNSPod 凭据具有 `DescribeRecordList`、`CreateRecord`、
+`ModifyRecord` 和 `DeleteRecord` 权限。仅操作配置列表及其待删除条目对应的默认线路
+AAAA 记录，保留其他名称、线路和类型（包括 ACME TXT）。
+
+保存成功表示本地配置已持久化，云端完成情况以页面同步状态为准。删除请求随配置原子
+保存，网络或权限失败后由 worker 自动重试；停用 DDNS 或停止 worker 时暂停云端操作，
+再次启用后继续同步。删除最后一条记录也可保存，并且清理操作不依赖公网 IPv6 地址。
+重新添加尚未同步删除的名称会取消删除；重命名先创建新记录，再删除旧记录。
+
 目标设备上的命令行诊断入口继续保留：
 
 ```bash
@@ -691,8 +706,8 @@ camera-hub worker ddns --once
 ```
 
 常驻进程默认每 60 秒检查本机前缀，前缀变化时更新所有目标记录；即使前缀未变，
-也会每 6 小时强制与 DNSPod 对账。它只修改已存在且唯一的默认线路 AAAA 记录，
-不会自动创建记录；查询失败或发现重复记录时不会提交新状态。
+也会每 6 小时强制与 DNSPod 对账。受影响的名称存在多条默认线路 AAAA 记录时，
+整轮同步在写入前报错；查询或写入失败不会提交成功状态，下一轮重新查询并继续同步。
 
 ### Termux
 

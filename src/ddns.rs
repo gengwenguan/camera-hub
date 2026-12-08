@@ -41,6 +41,17 @@ pub struct DdnsConfig {
     pub interval_seconds: u64,
     pub force_seconds: u64,
     pub records: Vec<DdnsRecordConfig>,
+    /// Names created by device registration; manual records are never adopted.
+    pub managed_records: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_deletions: Vec<DdnsRecordDeletion>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DdnsRecordDeletion {
+    domain: String,
+    name: String,
+    revision: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -79,6 +90,7 @@ pub struct DdnsPublicConfig {
     pub interval_seconds: u64,
     pub force_seconds: u64,
     pub records: Vec<DdnsRecordConfig>,
+    pub managed_records: Vec<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -118,6 +130,8 @@ pub struct DdnsStatus {
     pub last_success_epoch: u64,
     pub next_attempt_epoch: u64,
     pub changed_count: u64,
+    pub created_count: u64,
+    pub deleted_count: u64,
     pub consecutive_failures: u64,
     pub last_error: String,
 }
@@ -128,6 +142,7 @@ struct DdnsState {
     prefix: String,
     config_fingerprint: String,
     last_verified_epoch: i64,
+    last_verified_revision: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +172,8 @@ pub struct DdnsSyncResult {
     pub stable_ipv6: String,
     pub prefix: String,
     pub changed: usize,
+    pub created: usize,
+    pub deleted: usize,
     pub verified: bool,
     pub last_verified_epoch: u64,
 }
@@ -199,6 +216,8 @@ impl Default for DdnsConfig {
             interval_seconds: 60,
             force_seconds: 21_600,
             records: default_records(),
+            managed_records: Vec::new(),
+            pending_deletions: Vec::new(),
         }
     }
 }
@@ -227,6 +246,8 @@ impl Default for DdnsStatus {
             last_success_epoch: 0,
             next_attempt_epoch: 0,
             changed_count: 0,
+            created_count: 0,
+            deleted_count: 0,
             consecutive_failures: 0,
             last_error: String::new(),
         }
@@ -250,15 +271,22 @@ impl DdnsConfig {
             bail!("强制对账周期必须大于检查周期且不超过 30 天");
         }
         self.records = normalize_records(self.records)?;
+        for deletion in &mut self.pending_deletions {
+            deletion.domain = normalize_domain(&deletion.domain)?;
+            deletion.name = deletion.name.trim().to_ascii_lowercase();
+            if !valid_record_name(&deletion.name)
+                || deletion.revision == 0
+                || deletion.revision > self.revision
+            {
+                bail!("待删除的 DDNS 记录无效");
+            }
+        }
         Ok(self)
     }
 
     pub fn readiness_error(&self) -> Option<String> {
         if self.secret_id.is_empty() || self.secret_key.is_empty() {
             return Some("启用 DDNS 前必须配置 DNSPod SecretId 和 SecretKey".to_owned());
-        }
-        if self.records.is_empty() {
-            return Some("启用 DDNS 前必须至少配置一条 AAAA 记录".to_owned());
         }
         None
     }
@@ -276,6 +304,7 @@ impl DdnsConfig {
             interval_seconds: self.interval_seconds,
             force_seconds: self.force_seconds,
             records: self.records.clone(),
+            managed_records: self.managed_records.clone(),
         }
     }
 
@@ -284,6 +313,18 @@ impl DdnsConfig {
             bail!("DDNS 配置已被其他会话修改，请重新加载");
         }
         let mut next = self.clone();
+        if !self.managed_records.is_empty()
+            && update.domain.trim().to_ascii_lowercase() != self.domain
+        {
+            bail!("请先删除已登记的设备服务再更换主域");
+        }
+        for name in &self.managed_records {
+            let current = self.records.iter().find(|record| &record.name == name);
+            let proposed = update.records.iter().find(|record| &record.name == name);
+            if current.map(|record| &record.iid) != proposed.map(|record| &record.iid) {
+                bail!("设备管理的记录请在设备接入区域修改或删除");
+            }
+        }
         next.enabled = update.enabled;
         let secret_id = clean_secret(&update.secret_id, "DNSPod SecretId")?;
         if secret_id != next.secret_id && update.secret_key.trim().is_empty() {
@@ -304,6 +345,30 @@ impl DdnsConfig {
         next.records = update.records;
         next.revision = next.revision.saturating_add(1);
         next = next.normalize()?;
+        // Keep deletion intent in the same atomic write as the new configuration.
+        // Re-adding a name cancels its outstanding deletion.
+        next.pending_deletions.retain(|deletion| {
+            deletion.domain != next.domain
+                || !next
+                    .records
+                    .iter()
+                    .any(|record| record.name == deletion.name)
+        });
+        for record in &self.records {
+            if (self.domain != next.domain
+                || !next.records.iter().any(|target| target.name == record.name))
+                && !next
+                    .pending_deletions
+                    .iter()
+                    .any(|deletion| deletion.domain == self.domain && deletion.name == record.name)
+            {
+                next.pending_deletions.push(DdnsRecordDeletion {
+                    domain: self.domain.clone(),
+                    name: record.name.clone(),
+                    revision: next.revision,
+                });
+            }
+        }
         if next.enabled
             && let Some(error) = next.readiness_error()
         {
@@ -349,8 +414,65 @@ impl DdnsConfigStore {
         self.current.clone()
     }
 
+    /// Reconcile registry references through the same store as the administrator form.
+    pub fn sync_managed(&mut self, desired: Vec<DdnsRecordConfig>) -> Result<()> {
+        let desired = normalize_records(desired)?;
+        let mut next = self.current.clone();
+        let mut records = next.records.clone();
+        records.retain(|record| {
+            !next.managed_records.contains(&record.name)
+                || desired.iter().any(|target| target.name == record.name)
+        });
+        let mut managed = Vec::new();
+        for target in desired {
+            if let Some(record) = records.iter_mut().find(|record| record.name == target.name) {
+                if next.managed_records.contains(&target.name) {
+                    record.iid = target.iid;
+                    managed.push(target.name);
+                } else if record.iid != target.iid {
+                    bail!("域名已被手工 DDNS 记录占用");
+                }
+            } else {
+                managed.push(target.name.clone());
+                records.push(target);
+            }
+        }
+        if serde_json::to_value(&records)? == serde_json::to_value(&next.records)?
+            && managed == next.managed_records
+        {
+            return Ok(());
+        }
+        // Use apply_update's deletion journal while intentionally changing managed references.
+        next.managed_records.clear();
+        let update = DdnsConfigUpdate {
+            revision: next.revision,
+            enabled: next.enabled,
+            domain: next.domain.clone(),
+            secret_id: next.secret_id.clone(),
+            interface: next.interface.clone(),
+            ttl: next.ttl,
+            interval_seconds: next.interval_seconds,
+            force_seconds: next.force_seconds,
+            records,
+            ..Default::default()
+        };
+        next = next.apply_update(update)?;
+        next.managed_records = managed;
+        self.save(&next)?;
+        self.current = next;
+        Ok(())
+    }
+
     pub fn update(&mut self, update: DdnsConfigUpdate) -> Result<DdnsPublicConfig> {
-        let next = self.current.apply_update(update)?;
+        let state_path = std::env::var_os("CAMERA_HUB_DDNS_STATE_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.path.with_extension("state"));
+        let verified_revision = load_state(&state_path).last_verified_revision;
+        let mut current = self.current.clone();
+        current
+            .pending_deletions
+            .retain(|deletion| deletion.revision > verified_revision);
+        let next = current.apply_update(update)?;
         self.save(&next)?;
         self.current = next;
         Ok(self.current.public())
@@ -478,6 +600,31 @@ impl DnspodClient {
         .await?;
         Ok(())
     }
+
+    async fn create(&self, domain: &str, target: &DdnsPlannedRecord, ttl: u64) -> Result<()> {
+        self.call(
+            "CreateRecord",
+            json!({
+                "Domain": domain,
+                "SubDomain": target.name,
+                "RecordType": "AAAA",
+                "RecordLine": "默认",
+                "Value": target.address,
+                "TTL": ttl,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, domain: &str, record_id: u64) -> Result<()> {
+        self.call(
+            "DeleteRecord",
+            json!({"Domain": domain, "RecordId": record_id}),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 pub fn load_config(path: &Path) -> Result<DdnsConfig> {
@@ -547,10 +694,32 @@ pub async fn reconcile_with_endpoint(
     if let Some(error) = config.readiness_error() {
         bail!(error);
     }
+    let stable_address = if config.records.is_empty() {
+        None
+    } else {
+        Some(read_stable_global_ipv6(&config.interface)?)
+    };
+    reconcile_with_address(&config, state_path, force, endpoint, stable_address).await
+}
+
+async fn reconcile_with_address(
+    config: &DdnsConfig,
+    state_path: &Path,
+    force: bool,
+    endpoint: &str,
+    stable_address: Option<Ipv6Addr>,
+) -> Result<DdnsSyncResult> {
     let targets = record_targets(&config.records)?;
-    let stable_address = read_stable_global_ipv6(&config.interface)?;
-    let prefix = ipv6_prefix_64(stable_address);
-    let prefix_text = Ipv6Addr::from(prefix).to_string();
+    let prefix = stable_address.map(ipv6_prefix_64).unwrap_or_default();
+    let prefix_text = stable_address
+        .map(|_| Ipv6Addr::from(prefix).to_string())
+        .unwrap_or_default();
+    let stable_ipv6 = stable_address
+        .map(|address| address.to_string())
+        .unwrap_or_default();
+    let display_prefix = stable_address
+        .map(|_| format!("{prefix_text}/64"))
+        .unwrap_or_default();
     let now = epoch_seconds() as i64;
     let mut state = load_state(state_path);
     let fingerprint = config_fingerprint(&config)?;
@@ -561,9 +730,11 @@ pub async fn reconcile_with_endpoint(
         && !force_due
     {
         return Ok(DdnsSyncResult {
-            stable_ipv6: stable_address.to_string(),
-            prefix: format!("{prefix_text}/64"),
+            stable_ipv6,
+            prefix: display_prefix,
             changed: 0,
+            created: 0,
+            deleted: 0,
             verified: false,
             last_verified_epoch: state.last_verified_epoch.max(0) as u64,
         });
@@ -571,56 +742,94 @@ pub async fn reconcile_with_endpoint(
 
     let plan = compose_plan(prefix, &config.domain, &targets);
     let client = DnspodClient::new(&config, endpoint)?;
-    let records = client.records(&config.domain).await?;
-    let mut current_by_name = HashMap::<&str, &RecordListItem>::new();
-    for record in &records {
-        if record.record_type == "AAAA"
-            && record.line == "默认"
-            && current_by_name
-                .insert(record.name.as_str(), record)
-                .is_some()
-        {
-            bail!(
-                "{} 存在多条默认线路 AAAA 记录，请先删除重复记录",
-                record.name
-            );
-        }
+    let deletions: Vec<_> = config
+        .pending_deletions
+        .iter()
+        .filter(|deletion| deletion.revision > state.last_verified_revision)
+        .filter(|deletion| {
+            deletion.domain != config.domain
+                || !plan.iter().any(|target| target.name == deletion.name)
+        })
+        .collect();
+    let mut domains = HashSet::new();
+    if !plan.is_empty() {
+        domains.insert(config.domain.as_str());
     }
+    domains.extend(deletions.iter().map(|deletion| deletion.domain.as_str()));
+    let mut records_by_domain = HashMap::new();
+    for domain in domains {
+        records_by_domain.insert(domain, client.records(domain).await?);
+    }
+    // Validate all affected names before making any cloud changes.
     for target in &plan {
-        if !current_by_name.contains_key(target.name.as_str()) {
-            bail!("DNSPod AAAA 记录 {} 不存在", target.fqdn);
-        }
+        find_record(&records_by_domain[config.domain.as_str()], &target.name)?;
+    }
+    for deletion in &deletions {
+        find_record(&records_by_domain[deletion.domain.as_str()], &deletion.name)?;
     }
 
     let mut changed = 0usize;
+    let mut created = 0usize;
+    let mut deleted = 0usize;
     for target in &plan {
-        let current = current_by_name[target.name.as_str()];
+        let Some(current) = find_record(&records_by_domain[config.domain.as_str()], &target.name)?
+        else {
+            client.create(&config.domain, target, config.ttl).await?;
+            created += 1;
+            continue;
+        };
         let address_matches = current
             .value
             .parse::<Ipv6Addr>()
             .ok()
             .map(|value| value.to_string())
             == Some(target.address.clone());
-        if address_matches && current.ttl == config.ttl {
-            continue;
+        if !address_matches || current.ttl != config.ttl {
+            client
+                .update(&config.domain, current, target, config.ttl)
+                .await?;
+            changed += 1;
         }
-        client
-            .update(&config.domain, current, target, config.ttl)
-            .await?;
-        changed += 1;
+    }
+    // Create the new names first, so a rename does not remove the old address
+    // when creation fails. Missing records already satisfy a deletion request.
+    for deletion in deletions {
+        if let Some(current) =
+            find_record(&records_by_domain[deletion.domain.as_str()], &deletion.name)?
+        {
+            client.delete(&deletion.domain, current.record_id).await?;
+            deleted += 1;
+        }
     }
 
     state.prefix = prefix_text.clone();
     state.config_fingerprint = fingerprint;
     state.last_verified_epoch = now;
+    state.last_verified_revision = config.revision;
     save_state(state_path, &state)?;
     Ok(DdnsSyncResult {
-        stable_ipv6: stable_address.to_string(),
-        prefix: format!("{prefix_text}/64"),
-        changed,
+        stable_ipv6,
+        prefix: display_prefix,
+        changed: changed + created + deleted,
+        created,
+        deleted,
         verified: true,
         last_verified_epoch: now.max(0) as u64,
     })
+}
+
+fn find_record<'a>(
+    records: &'a [RecordListItem],
+    name: &str,
+) -> Result<Option<&'a RecordListItem>> {
+    let mut matches = records.iter().filter(|record| {
+        record.name == name && record.record_type == "AAAA" && record.line == "默认"
+    });
+    let record = matches.next();
+    if matches.next().is_some() {
+        bail!("{name} 存在多条默认线路 AAAA 记录，请先删除重复记录");
+    }
+    Ok(record)
 }
 
 pub fn epoch_seconds() -> u64 {
@@ -846,6 +1055,7 @@ fn config_fingerprint(config: &DdnsConfig) -> Result<String> {
         "interface": config.interface,
         "ttl": config.ttl,
         "records": config.records,
+        "pending_deletions": config.pending_deletions,
     });
     Ok(sha256_hex(&serde_json::to_vec(&value)?))
 }
@@ -907,6 +1117,10 @@ fn save_state(path: &Path, state: &DdnsState) -> Result<()> {
 fn write_secure_json(path: &Path, value: &impl Serialize) -> Result<()> {
     crate::atomic_file::write_json(path, value)
 }
+
+#[cfg(test)]
+#[path = "ddns_tests.rs"]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

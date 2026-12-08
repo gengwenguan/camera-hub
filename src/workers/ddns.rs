@@ -233,7 +233,12 @@ async fn run_daemon(args: &Args) -> Result<()> {
 fn apply_success(status: &mut DdnsStatus, result: &DdnsSyncResult) {
     status.state = "online".to_owned();
     status.detail = if result.verified {
-        format!("DNSPod 对账完成，更新 {} 条记录", result.changed)
+        format!(
+            "DNSPod 同步完成：新增 {} 条，更新 {} 条，删除 {} 条",
+            result.created,
+            result.changed - result.created - result.deleted,
+            result.deleted,
+        )
     } else {
         "公网前缀未变化，等待下次检查".to_owned()
     };
@@ -241,6 +246,8 @@ fn apply_success(status: &mut DdnsStatus, result: &DdnsSyncResult) {
     status.prefix.clone_from(&result.prefix);
     status.last_success_epoch = result.last_verified_epoch;
     status.changed_count = result.changed as u64;
+    status.created_count = result.created as u64;
+    status.deleted_count = result.deleted as u64;
     status.consecutive_failures = 0;
     status.last_error.clear();
 }
@@ -293,11 +300,50 @@ fn print_preview(config: &DdnsConfig) -> Result<()> {
 
 fn print_result(result: &DdnsSyncResult) {
     println!(
-        "stable_ipv6={} prefix={} verified={} changed={}",
-        result.stable_ipv6, result.prefix, result.verified, result.changed
+        "stable_ipv6={} prefix={} verified={} changed={} created={} deleted={}",
+        result.stable_ipv6,
+        result.prefix,
+        result.verified,
+        result.changed,
+        result.created,
+        result.deleted
     );
 }
 
 fn log_line(message: &str) {
     eprintln!("{} {message}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn success_reports_cloud_lifecycle_counts() {
+        let mut status = DdnsStatus::default();
+        let result = DdnsSyncResult {
+            stable_ipv6: "2001:db8::1".into(),
+            prefix: "2001:db8::/64".into(),
+            changed: 6,
+            created: 1,
+            deleted: 2,
+            verified: true,
+            last_verified_epoch: 123,
+        };
+        apply_success(&mut status, &result);
+        assert_eq!(
+            status.detail,
+            "DNSPod 同步完成：新增 1 条，更新 3 条，删除 2 条"
+        );
+        assert_eq!(
+            (
+                status.changed_count,
+                status.created_count,
+                status.deleted_count
+            ),
+            (6, 1, 2)
+        );
+        assert_eq!(status.last_success_epoch, 123);
+        assert_eq!(status.state, "online");
+    }
 }
