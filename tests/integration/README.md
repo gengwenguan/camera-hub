@@ -10,6 +10,7 @@
 | `runtime_repairs.py` | HTTP/WebSocket 图片鉴权、空调状态、实体验收门禁、外部接口启停与并发配置持久化 | Linux Rust 二进制；临时目录和 mock IR，不发送真实红外 |
 | `tv_control.py` | 电视守护认证、健康检测、两次失败门槛、legacy adbd 握手/shell/sync、APK 传输、自动与手动恢复、持久化、授权失败；可选页面交互 | 桌面 Rust 二进制、Python；本机 9080 端口，`--browser` 需 Playwright Chromium，不连接真实设备 |
 | `certificates.py` | 原生 ACME DNS-01/JWS/CSR、shortlived、签发缓存和 TXT 清理重试、HTTPS 热加载、设备 WS 确认、离线和重连 | 桌面 Rust 二进制、Python cryptography/websocket-client；本地模拟 CA/DNS/设备，不访问真实 CA 或设备 |
+| `ddns.py` | Web 配置保存、停用暂停、删除持久化、worker 失败重试、空记录清理、幂等与 ACME TXT 保留 | 桌面 Rust 二进制、Python 标准库；本地 DNSPod mock，不访问真实 DNSPod |
 | `v831_certificate_hotload.py` | WS 下发、HTTPS/WSS 换证、旧连接收流、私钥拒绝、PID 与音视频增长、恢复生产证书 | 已部署的 MI6 APK 与 V831、ADB run-as、构建机 SSH、cryptography/websocket-client；会短暂更换缓存，finally 恢复，不申请 ACME |
 
 ```sh
@@ -40,6 +41,13 @@ cargo +1.94.1 build --locked
 ```
 
 设备 mock 验证完整证书包、当前连接确认及缓存重试；不会运行 SSH 或重启脚本。
+
+DDNS 配置与 worker 隔离验证：
+
+```sh
+cargo +1.94.1 build --locked --bin camera-hub
+python3 tests/integration/ddns.py --binary target/debug/camera-hub
+```
 
 真实设备热加载验收（短暂换证后恢复）：
 

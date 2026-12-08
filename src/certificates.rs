@@ -1,11 +1,13 @@
 use crate::atomic_file;
 use crate::certificate_edge::{self, CertificateLinks, EdgeCertificateConfig};
 use crate::config::Config;
+use crate::ddns_control::DdnsControl;
+use crate::device_services::{self, DeviceServices, Service};
 use anyhow::{Context, Result, bail};
 use axum::http::{Request, Response};
 use axum_server::tls_rustls::RustlsConfig;
 use bytes::Bytes;
-use camera_hub::ddns::{DdnsConfigStore, DnspodClient, epoch_seconds};
+use camera_hub::ddns::{DnspodClient, epoch_seconds};
 use http_body_util::{BodyExt, Full};
 use instant_acme::{
     Account, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType, HttpClient,
@@ -109,6 +111,9 @@ struct CertificateStatus {
     last_error: Option<String>,
     renewed: bool,
     reloaded: bool,
+    retry_at_epoch: u64,
+    consecutive_failures: u32,
+    error_kind: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -135,17 +140,42 @@ struct ChallengeRecord {
 
 pub struct CertificateService {
     pub links: CertificateLinks,
+    pub devices: DeviceServices,
+    ddns: Arc<DdnsControl>,
     hub: Config,
     directory: PathBuf,
     config: Mutex<CertificateConfig>,
     status: Mutex<Status>,
-    tls: RwLock<Option<RustlsConfig>>,
+    tls: RwLock<Option<(RustlsConfig, u64)>>,
     wake: Notify,
     force: AtomicBool,
 }
 
+#[derive(Clone)]
+pub struct ValidCertificateAcceptor(pub Arc<CertificateService>);
+
+impl<S: Send + 'static> axum_server::accept::Accept<tokio::net::TcpStream, S>
+    for ValidCertificateAcceptor
+{
+    type Stream = tokio::net::TcpStream;
+    type Service = S;
+    type Future = Pin<Box<dyn Future<Output = std::io::Result<(Self::Stream, S)>> + Send>>;
+
+    fn accept(&self, stream: Self::Stream, service: S) -> Self::Future {
+        let certificates = self.0.clone();
+        Box::pin(async move {
+            if certificates.tls_config().await.is_none() {
+                return Err(std::io::Error::other(
+                    "TLS certificate unavailable or expired",
+                ));
+            }
+            Ok((stream, service))
+        })
+    }
+}
+
 impl CertificateService {
-    pub async fn load(hub: &Config) -> Result<Arc<Self>> {
+    pub async fn load(hub: &Config, ddns: Arc<DdnsControl>) -> Result<Arc<Self>> {
         let directory = hub.certificates_config_file.with_extension("state");
         let loaded =
             read_json::<CertificateConfig>(&hub.certificates_config_file).and_then(|config| {
@@ -166,6 +196,8 @@ impl CertificateService {
         status.checking = false;
         let service = Arc::new(Self {
             links: CertificateLinks::default(),
+            devices: DeviceServices::load(directory.join("device-services.json"))?,
+            ddns,
             hub: hub.clone(),
             directory,
             config: Mutex::new(config.clone()),
@@ -187,14 +219,25 @@ impl CertificateService {
             }
         }
         if service.tls.read().await.is_none() && hub.tls_cert.is_file() && hub.tls_key.is_file() {
-            *service.tls.write().await =
-                Some(RustlsConfig::from_pem_file(&hub.tls_cert, &hub.tls_key).await?);
+            let chain = fs::read_to_string(&hub.tls_cert)?;
+            let expiry = leaf_expiry(&chain)?;
+            if expiry > epoch_seconds() {
+                *service.tls.write().await = Some((
+                    RustlsConfig::from_pem_file(&hub.tls_cert, &hub.tls_key).await?,
+                    expiry,
+                ));
+            }
         }
         Ok(service)
     }
 
     pub async fn tls_config(&self) -> Option<RustlsConfig> {
-        self.tls.read().await.clone()
+        self.tls
+            .read()
+            .await
+            .as_ref()
+            .filter(|(_, expiry)| *expiry > epoch_seconds())
+            .map(|(config, _)| config.clone())
     }
 
     pub fn overview(&self) -> Value {
@@ -209,8 +252,17 @@ impl CertificateService {
         let mut current = self.config.lock().unwrap();
         atomic_file::write_json(&self.hub.certificates_config_file, &config)?;
         *current = config;
-        self.wake.notify_one();
+        self.devices.reset_retries()?;
+        self.configuration_changed();
         Ok(())
+    }
+
+    pub fn configuration_changed(&self) {
+        for status in &mut self.status.lock().unwrap().certificates {
+            status.retry_at_epoch = 0;
+            status.consecutive_failures = 0;
+        }
+        self.wake.notify_one();
     }
 
     pub fn request_check(&self, force: bool) {
@@ -227,23 +279,187 @@ impl CertificateService {
                 let config = service.config.lock().unwrap().clone();
                 let force = service.force.swap(false, Ordering::Relaxed);
                 let failed = if config.enabled {
-                    service.check(&config, force).await
+                    let own_failed = service.check(&config, force).await;
+                    let external_failed = service.check_devices(&config).await;
+                    own_failed || external_failed
                 } else {
                     let mut status = service.status.lock().unwrap();
                     status.next_attempt_epoch = 0;
                     false
                 };
-                let delay = if failed {
-                    config.retry_seconds
-                } else {
-                    config.interval_seconds
-                };
+                let now = epoch_seconds();
+                let retry = service
+                    .status
+                    .lock()
+                    .unwrap()
+                    .certificates
+                    .iter()
+                    .filter(|status| status.retry_at_epoch > now)
+                    .map(|status| status.retry_at_epoch)
+                    .min()
+                    .into_iter()
+                    .chain(service.devices.next_retry())
+                    .min();
+                let delay = retry
+                    .map(|at| at.saturating_sub(now).min(config.interval_seconds))
+                    .unwrap_or(if failed {
+                        config.retry_seconds
+                    } else {
+                        config.interval_seconds
+                    })
+                    .max(1);
                 tokio::select! {
                     _ = service.wake.notified() => {},
                     _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
                 }
             }
         })
+    }
+
+    pub fn local_domain(&self) -> String {
+        self.config.lock().unwrap().local_domain.clone()
+    }
+
+    pub fn device_issuance_enabled(&self) -> bool {
+        self.config.lock().unwrap().enabled
+    }
+
+    pub fn hub_url(&self) -> Option<String> {
+        let domain = self.local_domain();
+        (!domain.is_empty()).then(|| format!("https://{domain}:{}", self.hub.tls_bind.port()))
+    }
+
+    async fn check_devices(&self, config: &CertificateConfig) -> bool {
+        let mut failed = false;
+        if let Err(error) = self.devices.reconcile_dns(&self.ddns) {
+            warn!(%error, "恢复设备 DNS 引用失败");
+            failed = true;
+        }
+        let dns_config = self.ddns.config();
+        let dns = match DnspodClient::new(&dns_config, &config.dnspod_endpoint) {
+            Ok(dns) => dns,
+            Err(error) => {
+                warn!(%error, "设备签发 DNS 客户端不可用");
+                return true;
+            }
+        };
+        // Recover TXT records even for jobs removed while an issuance was in flight.
+        if let Ok(entries) = fs::read_dir(&self.directory) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".external-challenge.json")
+                    && let Err(error) = cleanup(&dns, &entry.path()).await
+                {
+                    warn!(%error, "清理设备 DNS 验证记录失败");
+                    failed = true;
+                }
+            }
+        }
+        for mut job in self.devices.due() {
+            let result = tokio::time::timeout(
+                Duration::from_secs(600),
+                self.issue_device(config, &dns_config.domain, &dns, &mut job),
+            )
+            .await;
+            match result {
+                Ok(Ok(())) => {
+                    job.last_error = None;
+                    job.retry_at_epoch = 0;
+                    job.consecutive_failures = 0;
+                    job.error_kind = None;
+                }
+                error => {
+                    failed = true;
+                    let error = match error {
+                        Ok(Err(error)) => error,
+                        Err(_) => anyhow::anyhow!("设备证书签发超时"),
+                        _ => unreachable!(),
+                    };
+                    job.consecutive_failures = job.consecutive_failures.saturating_add(1);
+                    let (kind, delay) =
+                        failure_retry(&error, job.consecutive_failures, config.retry_seconds);
+                    job.last_error = Some(format!("{error:#}"));
+                    job.error_kind = Some(kind.into());
+                    job.retry_at_epoch = epoch_seconds().saturating_add(delay);
+                }
+            }
+            if let Err(error) = self.devices.update_job(&job) {
+                warn!(%error, "保存设备签发结果失败");
+                failed = true;
+            }
+        }
+        failed
+    }
+
+    async fn issue_device(
+        &self,
+        config: &CertificateConfig,
+        zone: &str,
+        dns: &DnspodClient,
+        job: &mut Service,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let journal = self.directory.join(format!(
+            "{}.external-challenge.json",
+            hex::encode(Sha256::digest(format!(
+                "{}:{}",
+                job.device_id, job.service_id
+            )))
+        ));
+        cleanup(dns, &journal).await?;
+        let result = async {
+            let (csr, _) = device_services::validate_csr(&job.csr_pem, &job.domain)?;
+            let account = self.account(config).await?;
+            if job.order_directory.as_deref() != Some(&config.directory) {
+                job.order_url = None;
+            }
+            let mut order = if let Some(url) = &job.order_url {
+                // A network failure must retain the order; never create another on an ambiguous result.
+                let mut order = account.order(url.clone()).await?;
+                if order.state().status == OrderStatus::Invalid {
+                    job.order_url = None;
+                    self.devices.update_job(job)?;
+                    bail!("ACME 订单已失效，将退避重试");
+                }
+                order
+            } else {
+                let identifiers = [Identifier::Dns(job.domain.clone())];
+                let order = account.new_order(&NewOrder::new(&identifiers)).await?;
+                job.order_url = Some(order.url().to_owned());
+                job.order_directory = Some(config.directory.clone());
+                if !self.devices.update_job(job)? {
+                    bail!("registration_changed");
+                }
+                order
+            };
+            let retry = RetryPolicy::new().timeout(Duration::from_secs(180));
+            if order.state().status == OrderStatus::Pending {
+                self.authorize(config, &job.domain, zone, dns, &journal, &mut order)
+                    .await?;
+                if order.poll_ready(&retry).await? != OrderStatus::Ready {
+                    bail!("ACME 订单未进入 ready 状态");
+                }
+            }
+            if order.state().status == OrderStatus::Ready {
+                order.finalize_csr(&csr).await?;
+            }
+            let chain = order.poll_certificate(&retry).await?;
+            job.certificate = Some(device_services::validate_chain(
+                &chain,
+                &job.domain,
+                &job.spki_sha256,
+            )?);
+            job.order_url = None;
+            job.order_directory = None;
+            self.devices.update_job(job)?;
+            Ok(())
+        }
+        .await;
+        let cleaned = cleanup(dns, &journal).await;
+        result?;
+        cleaned
     }
 
     async fn check(&self, config: &CertificateConfig, force: bool) -> bool {
@@ -264,6 +480,9 @@ impl CertificateService {
             )
             .filter(|(domain, _)| !domain.is_empty())
         {
+            if edge.is_some() && self.devices.owns(domain) {
+                continue;
+            }
             let previous = self
                 .status
                 .lock()
@@ -279,6 +498,10 @@ impl CertificateService {
                 reloaded: false,
                 ..previous
             };
+            if !force && status.retry_at_epoch > epoch_seconds() {
+                statuses.push(status);
+                continue;
+            }
             let result = tokio::time::timeout(
                 Duration::from_secs(600),
                 self.check_target(config, domain, edge, force, &mut status),
@@ -288,14 +511,23 @@ impl CertificateService {
                 Ok(Ok(())) => {
                     status.last_error = None;
                     status.last_success_epoch = epoch_seconds();
+                    status.retry_at_epoch = 0;
+                    status.consecutive_failures = 0;
+                    status.error_kind = None;
                 }
                 error => {
                     failed = true;
-                    let message = match error {
-                        Ok(Err(error)) => format!("{error:#}"),
-                        Err(_) => "证书续期操作超时".to_owned(),
+                    let error = match error {
+                        Ok(Err(error)) => error,
+                        Err(_) => anyhow::anyhow!("证书续期操作超时"),
                         Ok(Ok(())) => unreachable!(),
                     };
+                    status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+                    let (kind, delay) =
+                        failure_retry(&error, status.consecutive_failures, config.retry_seconds);
+                    status.retry_at_epoch = epoch_seconds().saturating_add(delay);
+                    status.error_kind = Some(kind.into());
+                    let message = format!("{error:#}");
                     warn!(%domain, error = %message, "证书检查失败，将自动重试");
                     status.last_error = Some(message);
                 }
@@ -305,12 +537,13 @@ impl CertificateService {
         let mut status = self.status.lock().unwrap();
         status.checking = false;
         status.certificates = statuses;
-        status.next_attempt_epoch = epoch_seconds()
-            + if failed {
-                config.retry_seconds
-            } else {
-                config.interval_seconds
-            };
+        status.next_attempt_epoch = status
+            .certificates
+            .iter()
+            .filter(|cert| cert.retry_at_epoch > epoch_seconds())
+            .map(|cert| cert.retry_at_epoch)
+            .min()
+            .unwrap_or(epoch_seconds() + config.interval_seconds);
         if let Err(error) = atomic_file::write_json(&self.directory.join("status.json"), &*status) {
             warn!(%error, "保存证书状态失败");
         }
@@ -344,8 +577,7 @@ impl CertificateService {
             (status.not_after_epoch, status.renew_at_epoch) =
                 certificate_dates(domain, &current.chain)?;
         }
-        let dns = DdnsConfigStore::load(self.hub.ddns_config_file.clone())?;
-        let dns = dns.current();
+        let dns = self.ddns.config();
         let client = DnspodClient::new(&dns, &config.dnspod_endpoint)?;
         let journal = self.directory.join(format!("{domain}.challenge.json"));
         // Do this even when the certificate isn't due: recover records left by cancellation/crash.
@@ -378,7 +610,9 @@ impl CertificateService {
         }
         let bundle = bundle.context("没有可部署的证书")?;
         status.reloaded = if let Some(edge) = edge {
-            self.links.synchronize(edge, &bundle.chain, &bundle.key).await?
+            self.links
+                .synchronize(edge, &bundle.chain, &bundle.key)
+                .await?
         } else {
             self.deploy_local(domain, &bundle).await?
         };
@@ -388,7 +622,10 @@ impl CertificateService {
     }
 
     async fn deploy_local(&self, domain: &str, bundle: &Bundle) -> Result<bool> {
-        certificate_dates(domain, &bundle.chain)?;
+        let (expiry, _) = certificate_dates(domain, &bundle.chain)?;
+        if expiry <= epoch_seconds() {
+            bail!("本机证书已过期");
+        }
         let candidate = RustlsConfig::from_pem(
             bundle.chain.as_bytes().to_vec(),
             bundle.key.as_bytes().to_vec(),
@@ -402,12 +639,15 @@ impl CertificateService {
             write_pem(&self.hub.tls_cert, &bundle.chain)?;
         }
         let mut tls = self.tls.write().await;
-        if let Some(tls) = tls.as_ref() {
+        if let Some((tls, _)) = tls.as_ref() {
             if changed {
                 tls.reload_from_config(candidate.get_inner());
             }
         } else {
-            *tls = Some(candidate);
+            *tls = Some((candidate, expiry));
+        }
+        if let Some((_, installed_expiry)) = tls.as_mut() {
+            *installed_expiry = expiry;
         }
         Ok(changed)
     }
@@ -455,44 +695,16 @@ impl CertificateService {
         dns: &DnspodClient,
         journal: &Path,
     ) -> Result<Bundle> {
-        let name = if domain == zone {
-            "_acme-challenge".to_owned()
-        } else {
-            format!(
-                "_acme-challenge.{}",
-                domain
-                    .strip_suffix(&format!(".{zone}"))
-                    .context("证书域名不属于配置的 DNSPod 主域名")?
-            )
-        };
         let result = async {
             let account = self.account(config).await?;
             let identifiers = [Identifier::Dns(domain.to_owned())];
             let mut request = NewOrder::new(&identifiers);
-            if shortlived { request = request.profile("shortlived"); }
-            let mut order = account.new_order(&request).await?;
-            let mut authorizations = order.authorizations();
-            while let Some(authorization) = authorizations.next().await {
-                let mut authorization = authorization?;
-                if authorization.status == AuthorizationStatus::Valid { continue; }
-                if authorization.status != AuthorizationStatus::Pending {
-                    bail!("ACME 授权状态异常: {:?}", authorization.status);
-                }
-                let mut challenge = authorization.challenge(ChallengeType::Dns01)
-                    .context("ACME 未提供 DNS-01 验证")?;
-                let response = dns.call("CreateRecord", json!({
-                    "Domain": zone, "SubDomain": name, "RecordType": "TXT",
-                    "RecordLine": "默认", "Value": challenge.key_authorization().dns_value(), "TTL": 600,
-                })).await?;
-                let id = response.get("RecordId").and_then(Value::as_u64)
-                    .context("DNSPod 创建 TXT 未返回 RecordId")?;
-                if let Err(error) = atomic_file::write_json(journal, &ChallengeRecord { zone: zone.to_owned(), id }) {
-                    let _ = dns.call("DeleteRecord", json!({"Domain": zone, "RecordId": id})).await;
-                    return Err(error);
-                }
-                tokio::time::sleep(Duration::from_secs(config.dns_wait_seconds)).await;
-                challenge.set_ready().await?;
+            if shortlived {
+                request = request.profile("shortlived");
             }
+            let mut order = account.new_order(&request).await?;
+            self.authorize(config, domain, zone, dns, journal, &mut order)
+                .await?;
             let retry = RetryPolicy::new().timeout(Duration::from_secs(180));
             if order.poll_ready(&retry).await? != OrderStatus::Ready {
                 bail!("ACME 订单未进入 ready 状态");
@@ -501,9 +713,11 @@ impl CertificateService {
             let chain = order.poll_certificate(&retry).await?;
             certificate_dates(domain, &chain)?;
             RustlsConfig::from_pem(chain.as_bytes().to_vec(), key.as_bytes().to_vec())
-                .await.context("验证 ACME 签发证书与私钥")?;
+                .await
+                .context("验证 ACME 签发证书与私钥")?;
             Ok(Bundle { chain, key })
-        }.await;
+        }
+        .await;
         let cleaned = cleanup(dns, journal).await;
         match (result, cleaned) {
             (Ok(bundle), Err(error)) => {
@@ -514,6 +728,63 @@ impl CertificateService {
             (Ok(bundle), Ok(())) => Ok(bundle),
             (Err(error), _) => Err(error),
         }
+    }
+
+    async fn authorize(
+        &self,
+        config: &CertificateConfig,
+        domain: &str,
+        zone: &str,
+        dns: &DnspodClient,
+        journal: &Path,
+        order: &mut instant_acme::Order,
+    ) -> Result<()> {
+        let name = if domain == zone {
+            "_acme-challenge".to_owned()
+        } else {
+            format!(
+                "_acme-challenge.{}",
+                domain
+                    .strip_suffix(&format!(".{zone}"))
+                    .context("证书域名不属于配置的 DNSPod 主域名")?
+            )
+        };
+        let mut authorizations = order.authorizations();
+        while let Some(authorization) = authorizations.next().await {
+            let mut authorization = authorization?;
+            if authorization.status == AuthorizationStatus::Valid {
+                continue;
+            }
+            if authorization.status != AuthorizationStatus::Pending {
+                bail!("ACME 授权状态异常: {:?}", authorization.status);
+            }
+            let mut challenge = authorization
+                .challenge(ChallengeType::Dns01)
+                .context("ACME 未提供 DNS-01 验证")?;
+            let response = dns.call("CreateRecord", json!({
+                "Domain": zone, "SubDomain": name, "RecordType": "TXT",
+                "RecordLine": "默认", "Value": challenge.key_authorization().dns_value(), "TTL": 600,
+            })).await?;
+            let id = response
+                .get("RecordId")
+                .and_then(Value::as_u64)
+                .context("DNSPod 创建 TXT 未返回 RecordId")?;
+            if let Err(error) = atomic_file::write_json(
+                journal,
+                &ChallengeRecord {
+                    zone: zone.to_owned(),
+                    id,
+                },
+            ) {
+                let _ = dns
+                    .call("DeleteRecord", json!({"Domain": zone, "RecordId": id}))
+                    .await;
+                return Err(error);
+            }
+            tokio::time::sleep(Duration::from_secs(config.dns_wait_seconds)).await;
+            challenge.set_ready().await?;
+        }
+        Ok(())
     }
 }
 
@@ -589,6 +860,77 @@ fn write_pem(path: &Path, value: &str) -> Result<()> {
 
 struct AcmeHttp(reqwest::Client);
 
+#[derive(Debug)]
+struct AcmeWait {
+    status: u16,
+    delay: u64,
+    detail: String,
+}
+impl std::fmt::Display for AcmeWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ACME HTTP {}: {}", self.status, self.detail)
+    }
+}
+impl std::error::Error for AcmeWait {}
+
+fn retry_after(value: &str, now: u64) -> Option<u64> {
+    value.parse::<u64>().ok().or_else(|| {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()
+            .map(|date| (date.timestamp().max(0) as u64).saturating_sub(now))
+    })
+}
+
+fn failure_retry(error: &anyhow::Error, count: u32, initial: u64) -> (&'static str, u64) {
+    let acme = error.downcast_ref::<instant_acme::Error>();
+    let hint = match acme {
+        Some(instant_acme::Error::Other(error)) => error.downcast_ref::<AcmeWait>(),
+        _ => None,
+    };
+    let message = format!("{error:#}");
+    let kind = if hint.is_some_and(|hint| hint.status == 429)
+        || matches!(acme, Some(instant_acme::Error::Api(problem)) if problem.r#type.as_deref().is_some_and(|value| value.ends_with(":rateLimited")))
+    {
+        "rate_limited"
+    } else if message.contains("AuthFailure")
+        || message.contains("UnauthorizedOperation")
+        || message.contains("SecretId")
+        || message.contains("SecretKey")
+        || matches!(acme, Some(instant_acme::Error::Api(problem)) if problem.status == Some(401) || problem.status == Some(403))
+    {
+        "configuration"
+    } else {
+        "temporary"
+    };
+    let base = if kind == "configuration" {
+        initial.max(3600)
+    } else {
+        initial
+    };
+    let delay = base
+        .saturating_mul(1u64 << count.saturating_sub(1).min(16))
+        .min(86_400);
+    // Positive jitter never shortens a CA-mandated wait.
+    let jitter = rand::random::<u64>() % (delay / 5 + 1);
+    (
+        kind,
+        delay
+            .saturating_add(jitter)
+            .min(86_400)
+            .max(hint.map_or(0, |hint| hint.delay)),
+    )
+}
+
+fn leaf_expiry(chain: &str) -> Result<u64> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(chain.as_bytes())
+        .map_err(|_| anyhow::anyhow!("解析证书 PEM 失败"))?;
+    let leaf = pem.parse_x509()?;
+    if leaf.validity().not_before.timestamp() > epoch_seconds() as i64 {
+        bail!("证书尚未生效");
+    }
+    Ok(leaf.validity().not_after.timestamp().max(0) as u64)
+}
+
 impl HttpClient for AcmeHttp {
     fn request(
         &self,
@@ -605,6 +947,27 @@ impl HttpClient for AcmeHttp {
                     .body(body)
                     .send()
                     .await?;
+                if matches!(response.status().as_u16(), 429 | 503) {
+                    let status = response.status().as_u16();
+                    let delay = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| retry_after(value, epoch_seconds()))
+                        .unwrap_or(0);
+                    let detail = response
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|body| body["detail"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    return Err(AcmeWait {
+                        status,
+                        delay,
+                        detail,
+                    }
+                    .into());
+                }
                 let mut builder = Response::builder().status(response.status());
                 *builder.headers_mut().unwrap() = response.headers().clone();
                 Ok::<_, anyhow::Error>(builder.body(Full::new(response.bytes().await?))?.into())
@@ -614,3 +977,7 @@ impl HttpClient for AcmeHttp {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "certificates_tests.rs"]
+mod tests;

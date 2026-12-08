@@ -9,6 +9,7 @@ mod certificates;
 mod component_manager;
 mod config;
 mod ddns_control;
+mod device_services;
 mod flv_live;
 mod frames;
 mod http_proxy;
@@ -179,7 +180,7 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         config.ddns_config_file.clone(),
         config.ddns_status_file.clone(),
     )?);
-    let certificates = CertificateService::load(&config).await?;
+    let certificates = CertificateService::load(&config, ddns.clone()).await?;
     let voice = Arc::new(VoiceService::load(&config)?);
     let components = ComponentManager::start(&config)?;
     let ir = Arc::new(IrControl::new(&config)?);
@@ -210,6 +211,14 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
     ));
     spawn_cleaner(media, ai);
 
+    let device_app = Router::new()
+        .route("/api/v1/device-services/info", get(device_service_info))
+        .route("/api/v1/device-services/sync", post(device_service_sync))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_certificate_token,
+        ));
     let app = Router::new()
         .route("/login", get(auth::login_page))
         .route("/api/v1/auth/login", post(auth::login))
@@ -249,6 +258,15 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
             get(certificates_overview).put(update_certificates),
         )
         .route("/api/v1/certificates/check", post(check_certificates))
+        .route("/api/v1/device-services", get(device_services_overview))
+        .route(
+            "/api/v1/device-services/token",
+            post(reset_certificate_token),
+        )
+        .route(
+            "/api/v1/device-services/manage",
+            post(manage_device_service),
+        )
         .route("/api/v1/integrations/qq/notify", post(qq_notify_external))
         .route(
             "/api/v1/integrations/aircon/command",
@@ -373,6 +391,7 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(auth::require_auth))
         .layer(Extension(web_auth))
+        .merge(device_app)
         .with_state(state.clone());
 
     let certificate_task = certificates.spawn();
@@ -390,7 +409,9 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         };
         info!(%bind, "camera-hub HTTPS started");
-        if let Err(error) = axum_server::bind_rustls(bind, tls)
+        let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls)
+            .acceptor(certificates::ValidCertificateAcceptor(certificates));
+        if let Err(error) = axum_server::Server::bind(bind).acceptor(acceptor)
             .serve(tls_app.into_make_service_with_connect_info::<SocketAddr>())
             .await
         {
@@ -1056,6 +1077,145 @@ async fn ddns_overview(State(state): State<Arc<AppState>>) -> Json<serde_json::V
     Json(json!({"ddns":state.ddns.overview()}))
 }
 
+fn require_certificate_https(transport: auth::TransportSecurity) -> Result<(), ApiError> {
+    if !transport.secure {
+        return Err(ApiError {
+            status: StatusCode::UPGRADE_REQUIRED,
+            message: "certificate management requires HTTPS".into(),
+        });
+    }
+    Ok(())
+}
+
+async fn require_certificate_token(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let secure = request
+        .extensions()
+        .get::<auth::TransportSecurity>()
+        .is_some_and(|transport| transport.secure);
+    if !secure {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(json!({"error":"https_required"})),
+        )
+            .into_response();
+    }
+    let token = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !state.certificates.devices.authorized(token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid_certificate_token"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+async fn device_service_info(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(state.certificates.devices.info(&state.ddns))
+}
+
+async fn device_service_sync(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<device_services::SyncRequest>,
+) -> Response {
+    if !state.certificates.device_issuance_enabled() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"certificate_automation_disabled"})),
+        )
+            .into_response();
+    }
+    match state
+        .certificates
+        .devices
+        .sync(request, &state.ddns, &state.certificates.local_domain())
+    {
+        Ok((status, body)) => {
+            state.certificates.request_check(false);
+            let retry = body["retry_after_seconds"]
+                .as_u64()
+                .unwrap_or(30)
+                .to_string();
+            (
+                StatusCode::from_u16(status).unwrap(),
+                [
+                    (CACHE_CONTROL, "no-store"),
+                    (axum::http::header::RETRY_AFTER, &retry),
+                ],
+                Json(body),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let status = match message.as_str() {
+                "service_disabled" => StatusCode::FORBIDDEN,
+                "domain_conflict" | "revision_conflict" => StatusCode::CONFLICT,
+                "hub_not_configured" => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(json!({"error":message}))).into_response()
+        }
+    }
+}
+
+async fn device_services_overview(
+    State(state): State<Arc<AppState>>,
+    Extension(transport): Extension<auth::TransportSecurity>,
+) -> Result<Response, ApiError> {
+    require_certificate_https(transport)?;
+    let url = if state.certificates.tls_config().await.is_some() {
+        state.certificates.hub_url()
+    } else {
+        None
+    };
+    let mut overview = state.certificates.devices.overview(&state.ddns, url);
+    overview["automation_enabled"] = json!(state.certificates.device_issuance_enabled());
+    overview["ready"] =
+        json!(overview["ready"] == true && state.certificates.device_issuance_enabled());
+    Ok(([(CACHE_CONTROL, "no-store")], Json(overview)).into_response())
+}
+
+async fn reset_certificate_token(
+    State(state): State<Arc<AppState>>,
+    Extension(transport): Extension<auth::TransportSecurity>,
+) -> Result<Json<Value>, ApiError> {
+    require_certificate_https(transport)?;
+    state.certificates.devices.reset_token()?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct ManageDeviceService {
+    device_id: String,
+    service_id: String,
+    action: String,
+}
+async fn manage_device_service(
+    State(state): State<Arc<AppState>>,
+    Extension(transport): Extension<auth::TransportSecurity>,
+    Json(request): Json<ManageDeviceService>,
+) -> Result<Json<Value>, ApiError> {
+    require_certificate_https(transport)?;
+    state.certificates.devices.manage(
+        &request.device_id,
+        &request.service_id,
+        &request.action,
+        &state.ddns,
+    )?;
+    state.certificates.request_check(false);
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn certificates_overview(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(state.certificates.overview())
 }
@@ -1086,7 +1246,8 @@ async fn update_ddns(
     State(state): State<Arc<AppState>>,
     Json(update): Json<DdnsConfigUpdate>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let config = state.ddns.update(update)?;
+    let config = state.certificates.devices.update_ddns(&state.ddns, update)?;
+    state.certificates.configuration_changed();
     Ok(Json(json!({"ok":true,"config":config})))
 }
 
