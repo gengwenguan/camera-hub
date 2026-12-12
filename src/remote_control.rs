@@ -1,17 +1,19 @@
 mod media;
 mod moq;
+mod network;
 mod snapshot;
 
 use crate::auth::{TransportSecurity, WebAuth, constant_time_eq};
 use crate::certificates::CertificateService;
-use crate::config::{Config, DEFAULT_WEB_PASSWORD};
+use crate::config::Config;
 use anyhow::{Context, Result, ensure};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,25 +40,33 @@ pub async fn start(
     web_auth: Arc<WebAuth>,
 ) -> Result<(Router, JoinHandle<()>)> {
     ensure!(
-        !config.web_password.trim().is_empty() && config.web_password != DEFAULT_WEB_PASSWORD,
-        "set a non-default Hub web password to enable remote control"
-    );
-    ensure!(
         !config.moq_enabled || bind.port() == 0 || bind.port() != config.moq_bind.port(),
         "use separate UDP ports for remote control and camera MoQ"
     );
-    let service = Arc::new(RemoteControlService::load(
-        config.remote_control_file.clone(),
-    )?);
+    let mut service = RemoteControlService::load(config.remote_control_file.clone())?;
     let listener = moq::listen(bind, Arc::new(moq::HubIdentity(certificates))).await?;
+    service.device_port = listener
+        .local_addr()
+        .context("missing device socket address")?
+        .port();
+    let service = Arc::new(service);
     tracing::info!(bind = ?listener.local_addr(), "remote control MoQT draft 22 started");
     let task = tokio::spawn(moq::serve(listener, service.clone()));
-    Ok((service.router(web_auth), task))
+    Ok((
+        service.router(web_auth, config.remote_control_admin_networks.clone()),
+        task,
+    ))
 }
 
 struct RemoteControlService {
     path: PathBuf,
     registry: Mutex<Registry>,
+    device_port: u16,
+}
+
+struct RoomManagement {
+    auth: Arc<WebAuth>,
+    admin_networks: Vec<IpNet>,
 }
 
 struct Registry {
@@ -163,6 +173,7 @@ impl RemoteControlService {
         );
         Ok(Self {
             path,
+            device_port: 0,
             registry: Mutex::new(Registry {
                 rooms,
                 next_generation: 0,
@@ -170,14 +181,20 @@ impl RemoteControlService {
         })
     }
 
-    fn router(self: Arc<Self>, auth: Arc<WebAuth>) -> Router {
+    fn router(self: Arc<Self>, auth: Arc<WebAuth>, admin_networks: Vec<IpNet>) -> Router {
         let management = Router::new()
             .route(
                 "/api/v1/remote-control/rooms",
                 get(list_rooms).post(create_room),
             )
             .route("/api/v1/remote-control/rooms/{room}", delete(delete_room))
-            .route_layer(middleware::from_fn_with_state(auth, require_admin));
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(RoomManagement {
+                    auth,
+                    admin_networks,
+                }),
+                require_admin,
+            ));
         Router::new()
             .route("/api/v1/remote-control/rooms/{room}/status", get(status))
             .route(
@@ -319,12 +336,22 @@ async fn https_only(request: Request, next: Next) -> Response {
     response
 }
 
-async fn require_admin(State(auth): State<Arc<WebAuth>>, request: Request, next: Next) -> Response {
-    if auth.authorized(request.headers()) {
-        next.run(request).await
-    } else {
-        UNAUTHORIZED.into_response()
+async fn require_admin(
+    State(management): State<Arc<RoomManagement>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !management.auth.authorized(request.headers()) {
+        return UNAUTHORIZED.into_response();
     }
+    if !request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| network::trusted(peer.0.ip(), &management.admin_networks))
+    {
+        return ApiError(StatusCode::FORBIDDEN, "trusted_network_required").into_response();
+    }
+    next.run(request).await
 }
 
 fn authorized_room<'a>(
@@ -388,6 +415,7 @@ async fn create_room(
 async fn list_rooms(State(service): State<Arc<RemoteControlService>>) -> Json<Value> {
     let registry = service.registry.lock().unwrap();
     Json(json!({
+        "devicePort": service.device_port,
         "rooms": registry.rooms.iter().map(|(id, room)| room.status(id)).collect::<Vec<_>>()
     }))
 }

@@ -46,6 +46,15 @@ pub struct Config {
     #[arg(long, env = "CAMERA_HUB_REMOTE_CONTROL_BIND")]
     pub remote_control_bind: Option<SocketAddr>,
 
+    /// Additional trusted client network CIDRs, e.g. the room admin VPN subnet.
+    #[cfg(feature = "remote-control")]
+    #[arg(
+        long,
+        env = "CAMERA_HUB_REMOTE_CONTROL_ADMIN_NETWORKS",
+        value_delimiter = ','
+    )]
+    pub remote_control_admin_networks: Vec<ipnet::IpNet>,
+
     #[cfg(feature = "remote-control")]
     #[arg(
         long,

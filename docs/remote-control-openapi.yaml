@@ -14,16 +14,19 @@ paths:
       security: [{hubAdmin: []}]
       responses:
         '200':
-          description: 已登记房间，不含令牌
+          description: 可信网络内使用 Hub 会话登录后获取；不含令牌
           content:
             application/json:
               schema:
                 type: object
+                required: [rooms, devicePort]
                 properties:
+                  devicePort: {type: integer, minimum: 1, maximum: 65535, description: 设备 MoQT UDP 端口}
                   rooms:
                     type: array
                     items: {$ref: '#/components/schemas/RoomStatus'}
         default: {$ref: '#/components/responses/Problem'}
+        '403': {description: 需要 HTTPS 且 TCP 对端属于可信网络}
     post:
       operationId: createRoom
       security: [{hubAdmin: []}]
@@ -46,6 +49,7 @@ paths:
                       deviceToken: {type: string}
                       controllerToken: {type: string}
         default: {$ref: '#/components/responses/Problem'}
+        '403': {description: 需要 HTTPS 且 TCP 对端属于可信网络}
   /rooms/{roomId}:
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     delete:
@@ -53,6 +57,7 @@ paths:
       security: [{hubAdmin: []}]
       responses:
         '204': {description: 房间删除，现有连接和令牌失效}
+        '403': {description: 需要 HTTPS 且 TCP 对端属于可信网络}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/status:
     parameters: [{$ref: '#/components/parameters/RoomId'}]
@@ -148,7 +153,7 @@ paths:
         default: {$ref: '#/components/responses/Problem'}
 components:
   securitySchemes:
-    hubAdmin: {type: apiKey, in: cookie, name: camera_hub_session}
+    hubAdmin: {type: apiKey, in: cookie, name: camera_hub_session, description: 仅可信网络可管理房间；复用 Hub 登录}
     roomController: {type: http, scheme: bearer}
   parameters:
     RoomId:

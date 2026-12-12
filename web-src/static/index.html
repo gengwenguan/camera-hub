@@ -3,14 +3,14 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta name="color-scheme" content="dark light">
     <title>camera-hub</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20260811-5">
-    <link rel="stylesheet" href="/style.css?v=20261022-1">
+    <link rel="stylesheet" href="/style.css?v=20261213-console">
 </head>
-<body>
-    <div class="backdrop"></div>
-    <header class="topbar">
+<body class="console" data-theme="dark">
+    <a class="skip-link" href="#mainContent">跳到页面内容</a>
+    <aside class="app-sidebar" id="appSidebar" aria-label="主导航">
         <a class="brand" href="/" aria-label="camera-hub 首页">
             <span class="brand-mark" aria-hidden="true">
                 <svg viewBox="0 0 32 32">
@@ -23,36 +23,55 @@
             </span>
             <span>
                 <strong>camera-hub</strong>
-                <small>通用媒体处理节点</small>
+                <small>设备与媒体控制台</small>
             </span>
         </a>
+        <button class="button ghost sidebar-close" id="closeNavigation" type="button">关闭菜单</button>
+        <nav class="section-nav" aria-label="功能分区">
+            <button type="button" class="active" data-view-target="overview"><span class="nav-symbol" aria-hidden="true">⌂</span>工作台</button>
+            <div class="nav-group-label">设备与媒体</div>
+            <button type="button" data-view-target="camera"><span class="nav-symbol" aria-hidden="true">◉</span>摄像头</button>
+            <button type="button" data-view-target="phone"><span class="nav-symbol" aria-hidden="true">▯</span>手机远控</button>
+            <button type="button" data-view-target="tv"><span class="nav-symbol" aria-hidden="true">▣</span>电视控制</button>
+            <button type="button" data-view-target="aircon"><span class="nav-symbol" aria-hidden="true">❄</span>空调控制</button>
+            <div class="nav-group-label">交互与通知</div>
+            <button type="button" data-view-target="voice"><span class="nav-symbol" aria-hidden="true">≋</span>语音</button>
+            <button type="button" data-view-target="qq"><span class="nav-symbol" aria-hidden="true">◇</span>QQ 机器人</button>
+            <div class="nav-group-label">网络与系统</div>
+            <button type="button" data-view-target="ddns"><span class="nav-symbol" aria-hidden="true">◎</span>DDNS</button>
+            <button type="button" data-view-target="proxy"><span class="nav-symbol" aria-hidden="true">⇄</span>HTTP 代理</button>
+            <button type="button" data-view-target="resources"><span class="nav-symbol" aria-hidden="true">▤</span>服务与资源</button>
+            <div class="nav-group-label">开发与诊断</div>
+            <button type="button" data-view-target="evaluation"><span class="nav-symbol" aria-hidden="true">⌁</span>协议评测</button>
+            <button type="button" data-view-target="guides"><span class="nav-symbol" aria-hidden="true">↗</span>接口与接入</button>
+        </nav>
+        <p class="sidebar-footnote">本机 Hub · 后台服务持续运行</p>
+    </aside>
+    <button type="button" class="navigation-backdrop" id="navigationBackdrop" aria-label="关闭导航菜单" hidden></button>
+    <header class="topbar">
+        <div class="page-location">
+            <button class="button ghost navigation-toggle" id="openNavigation" type="button" aria-controls="appSidebar" aria-expanded="false" aria-label="打开导航菜单">☰</button>
+            <span class="location-parent" id="locationGroup">控制台</span>
+            <span class="location-divider" aria-hidden="true">/</span>
+            <span id="locationPage">工作台</span>
+        </div>
         <div class="top-actions">
             <span class="connection" id="hubConnection" data-state="idle">
                 <i></i><span>等待连接</span>
             </span>
+            <button class="button ghost" id="themeToggle" type="button" aria-label="切换为浅色外观">浅色</button>
             <button class="button ghost" id="refreshButton" type="button">刷新</button>
             <button class="button ghost" id="logoutButton" type="button">退出</button>
         </div>
     </header>
 
-    <main class="shell">
-        <nav class="section-nav" aria-label="功能分区">
-            <button type="button" class="active" data-view-target="overview">运行概览</button>
-            <button type="button" data-view-target="camera">摄像头</button>
-            <button type="button" data-view-target="voice">语音控制</button>
-            <button type="button" data-view-target="qq">QQ 机器人</button>
-            <button type="button" data-view-target="ddns">DDNS</button>
-            <button type="button" data-view-target="proxy">HTTP 代理</button>
-            <button type="button" data-view-target="tv">电视控制</button>
-        </nav>
-
+    <main class="shell" id="mainContent" tabindex="-1">
         <nav class="context-subnav" id="cameraSubnav"
              aria-label="摄像头功能" role="tablist" hidden>
             <button type="button" role="tab" data-camera-view-target="live">实时直播</button>
             <button type="button" role="tab" data-camera-view-target="playback">录像回放</button>
             <button type="button" role="tab" data-camera-view-target="photos">AI 相册</button>
             <button type="button" role="tab" data-camera-view-target="settings">录像与 AI 设置</button>
-            <button type="button" role="tab" data-camera-view-target="evaluation">协议评测</button>
         </nav>
 
         <nav class="context-subnav" id="voiceSubnav"
@@ -61,14 +80,19 @@
             <button type="button" role="tab" data-voice-view-target="profile">回复声纹</button>
             <button type="button" role="tab" data-voice-view-target="public">公共语音</button>
             <button type="button" role="tab" data-voice-view-target="status">服务状态</button>
-            <button type="button" role="tab" data-voice-view-target="aircon">空调控制</button>
+        </nav>
+
+        <nav class="context-subnav" id="ddnsSubnav" aria-label="DDNS 功能" role="tablist" hidden>
+            <button type="button" role="tab" data-ddns-view-target="status">同步状态</button>
+            <button type="button" role="tab" data-ddns-view-target="config">DNS 配置</button>
+            <button type="button" role="tab" data-ddns-view-target="certificates">设备证书</button>
         </nav>
 
         <section class="hero" data-view="overview">
             <div>
-                <p class="eyebrow">CAMERA HUB</p>
-                <h1>状态、AI 与远端录像</h1>
-                <p class="hero-copy">管理当前 camera-hub 节点。开发板硬件与日常功能请使用开发板 Web。</p>
+                <p class="eyebrow">WORKSPACE</p>
+                <h1>工作台</h1>
+                <p class="hero-copy">查看设备与服务，从这里开始日常操作。</p>
             </div>
             <div class="updated">
                 <span>最后更新</span>
@@ -76,30 +100,52 @@
             </div>
         </section>
 
-        <section class="metrics" aria-label="运行概览" data-view="overview">
+        <section class="workbench-shortcuts" data-view="overview" aria-label="常用操作">
+            <a href="#camera/live"><strong>看实时画面</strong><span>摄像头直播 <span aria-hidden="true">↗</span></span></a>
+            <a href="#phone"><strong>管理手机</strong><span>房间与设备接入 <span aria-hidden="true">↗</span></span></a>
+            <a href="#tv"><strong>打开电视控制</strong><span>远控与自动恢复 <span aria-hidden="true">↗</span></span></a>
+            <a href="#aircon"><strong>使用空调遥控器</strong><span>温度、模式与定时 <span aria-hidden="true">↗</span></span></a>
+        </section>
+
+        <section class="workbench-notice" data-view="overview" aria-label="状态提醒">
+            <strong>需要关注</strong>
+            <div id="workbenchAttention" role="status">正在检查设备与服务状态…</div>
+        </section>
+
+        <section class="metrics" aria-label="设备概况" data-view="overview">
             <article class="metric">
-                <span>在线设备</span>
+                <span>摄像头在线</span>
                 <strong id="onlineMetric">--</strong>
                 <small id="totalMetric">等待加载</small>
             </article>
             <article class="metric">
-                <span>正在录像</span>
-                <strong id="recordingMetric">--</strong>
-                <small>camera-hub 节点写入状态</small>
+                <span>手机房间在线</span>
+                <strong id="phoneMetric">--</strong>
+                <small id="phoneMetricDetail">正在读取房间状态</small>
             </article>
             <article class="metric">
-                <span>当前文件</span>
-                <strong id="bytesMetric">--</strong>
-                <small>当前分段累计大小</small>
+                <span>电视控制</span>
+                <strong id="tvMetric">--</strong>
+                <small id="tvMetricDetail">正在读取检测结果</small>
             </article>
             <article class="metric">
                 <span>服务运行</span>
                 <strong id="uptimeMetric">--</strong>
-                <small>camera-hub uptime</small>
+                <small>当前 Hub 进程</small>
             </article>
         </section>
 
-        <section class="panel host-panel" data-view="overview">
+        <section class="workbench-summary" data-view="overview">
+            <span>正在录像 <strong id="recordingMetric">--</strong> 路</span>
+            <span>当前录像分段合计 <strong id="bytesMetric">--</strong></span>
+            <a href="#resources">查看主机与服务 <span aria-hidden="true">→</span></a>
+        </section>
+
+        <section class="view-heading" data-view="resources" hidden>
+            <p class="eyebrow">SYSTEM</p><h1>服务与资源</h1>
+            <p>查看主机资源与后台组件，进入对应功能管理运行设置。</p>
+        </section>
+        <section class="panel host-panel" data-view="resources" hidden>
             <div class="panel-heading">
                 <div>
                     <p class="eyebrow">HOST SYSTEM</p>
@@ -131,17 +177,35 @@
             </div>
         </section>
 
+        <section class="panel" data-view="resources" hidden>
+            <div class="panel-heading"><h2>后台服务</h2><span class="panel-note">状态来自当前 Hub</span></div>
+            <div id="resourceServices" class="service-list"><div class="empty">正在读取服务状态…</div></div>
+        </section>
+
         <section class="panel" data-view="overview">
             <div class="panel-heading">
                 <div>
                     <p class="eyebrow">DEVICES</p>
-                    <h2>设备状态</h2>
+                    <h2>摄像头</h2>
                 </div>
                 <span class="panel-note">每 10 秒自动刷新</span>
             </div>
             <div class="device-grid" id="deviceGrid">
                 <div class="empty">正在加载设备状态…</div>
             </div>
+        </section>
+
+        <section class="view-heading" data-view="guides" hidden>
+            <p class="eyebrow">INTEGRATIONS</p><h1>接口与接入</h1>
+            <p>各功能的接入信息由对应页面提供。</p>
+        </section>
+        <section class="guide-grid" data-view="guides" hidden aria-label="接入说明入口">
+            <a class="panel" href="#phone"><h2>手机远控</h2><p>创建房间、领取令牌，接入截图与控制 API。</p><span>进入房间管理 →</span></a>
+            <a class="panel" href="#ddns/certificates"><h2>设备域名与证书</h2><p>查看设备同步地址、证书管理凭据与接入步骤。</p><span>查看设备证书 →</span></a>
+            <a class="panel" href="#proxy"><h2>HTTP 代理</h2><p>访问模板、鉴权信息与请求测试。</p><span>进入 HTTP 代理 →</span></a>
+            <a class="panel" href="#qq"><h2>QQ 消息推送</h2><p>查看外部程序推送接口和调用示例。</p><span>进入 QQ 机器人 →</span></a>
+            <a class="panel" href="#aircon"><h2>空调与外部 AI</h2><p>功能验收、接口启用及控制参数说明。</p><span>进入空调控制 →</span></a>
+            <a class="panel" href="#tv"><h2>电视 AI 指南</h2><p>电视控制地址、AI 操作指南与自动恢复配置。</p><span>进入电视控制 →</span></a>
         </section>
 
         <section class="view-heading" data-view="live" hidden>
@@ -446,8 +510,11 @@
             </div>
         </section>
 
-        <section class="panel voice-panel ir-panel" data-view="voice"
-                 data-voice-view="aircon" hidden>
+        <section class="view-heading" data-view="aircon" hidden>
+            <p class="eyebrow">DEVICE CONTROL</p><h1>空调控制</h1>
+            <p>使用红外遥控与定时，查看发送结果和设备功能验收。</p>
+        </section>
+        <section class="panel voice-panel ir-panel" data-view="aircon" hidden>
             <div class="panel-heading">
                 <div>
                     <p class="eyebrow">AIR CONDITIONER</p>
@@ -455,6 +522,7 @@
                 </div>
                 <span class="chip offline" id="irStatus">等待加载</span>
             </div>
+            <details class="advanced-section"><summary>红外服务与运行信息</summary>
             <div class="ir-runtime">
                 <div>
                     <dt>运行信息</dt>
@@ -483,6 +551,7 @@
                             data-service-control="ir" data-service-action="stop">停止</button>
                 </div>
             </div>
+            </details>
             <dl class="aircon-state-summary">
                 <div><dt>影子状态</dt><dd id="airconStateKnown">尚未同步</dd></div>
                 <div><dt>电源</dt><dd id="airconStatePower">--</dd></div>
@@ -734,6 +803,7 @@
                 <button class="button ghost" id="reloadVoice" type="button">重新加载</button>
             </div>
             <form id="voiceForm">
+                <details class="advanced-section"><summary>监听与播报设置</summary>
                 <div class="voice-global-grid">
                     <label class="toggle">
                         <input type="checkbox" id="voiceEnabled">
@@ -767,6 +837,7 @@
                         <input id="voiceFailureReply" type="text" maxlength="120" required>
                     </label>
                 </div>
+                </details>
                 <div class="voice-command-heading">
                     <div>
                         <h3>命令列表</h3>
@@ -777,6 +848,7 @@
                 <div class="voice-command-list" id="voiceCommandList"></div>
                 <div class="settings-actions">
                     <button class="button primary" id="saveVoice" type="submit">保存语音配置</button>
+                    <span id="voiceSaveState" class="panel-note" role="status">修改后请保存</span>
                 </div>
             </form>
         </section>
@@ -949,7 +1021,7 @@
             <p>使用当前网卡的公网 /64 前缀维护 DNSPod AAAA 记录。</p>
         </section>
 
-        <section class="panel ddns-panel" data-view="ddns" hidden>
+        <section class="panel ddns-panel" data-view="ddns" data-ddns-view="status" hidden>
             <div class="panel-heading">
                 <div>
                     <p class="eyebrow">WORKER STATUS</p>
@@ -986,7 +1058,7 @@
             </div>
         </section>
 
-        <section class="panel ddns-panel" data-view="ddns" hidden>
+        <section class="panel ddns-panel" data-view="ddns" data-ddns-view="config" hidden>
             <div class="panel-heading">
                 <div>
                     <p class="eyebrow">DNS CONFIGURATION</p>
@@ -1061,7 +1133,7 @@
             </form>
         </section>
 
-        <section class="panel ddns-panel" data-view="ddns" hidden>
+        <section class="panel ddns-panel" data-view="ddns" data-ddns-view="config" hidden>
             <div class="panel-heading">
                 <div>
                     <p class="eyebrow">ADDRESS PLAN</p>
@@ -1075,7 +1147,7 @@
             </div>
         </section>
 
-        <section class="panel ddns-panel" data-view="ddns" hidden>
+        <section class="panel ddns-panel" data-view="ddns" data-ddns-view="certificates" hidden>
             <div class="panel-heading">
                 <div><p class="eyebrow">DEVICE CERTIFICATES</p><h2>设备接入与证书管理</h2></div>
                 <button type="button" class="button" id="reloadDeviceServices">刷新</button>
@@ -1113,6 +1185,50 @@ Content-Type: application/json
 下次同步报告 installed_version 和 last_installation。
 device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></details>
             </details>
+        </section>
+
+        <section class="view-heading" data-view="phone" hidden>
+            <p class="eyebrow">PHONE CONTROL</p>
+            <h1>手机远控</h1>
+            <p>创建房间后，手机可主动连接 Hub。你可以在这里查看设备是否在线和支持的能力。</p>
+        </section>
+
+        <section class="panel phone-room-panel" data-view="phone" hidden aria-labelledby="remoteRoomsHeading">
+            <div class="panel-heading">
+                <h2 id="remoteRoomsHeading">手机远控房间</h2>
+                <button type="button" class="button" id="reloadRemoteRooms">刷新</button>
+            </div>
+            <p id="remoteRoomsStatus" role="status">等待加载</p>
+            <div id="remoteRooms" hidden>
+                <div id="remoteRoomList"></div>
+                <details id="remoteRoomCreate">
+                    <summary>创建房间</summary>
+                    <form id="remoteRoomForm" autocomplete="off">
+                        <div class="ddns-config-grid">
+                            <label><span>房间 ID</span><input name="roomId" placeholder="例如 living-room" maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
+                            <label><span>设备 ID</span><input name="deviceId" placeholder="例如 phone-01" maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
+                        </div>
+                        <p><small>用英文字母、数字、下划线或连字符。</small></p>
+                        <button type="submit" class="button primary" id="createRemoteRoom">创建并领取令牌</button>
+                    </form>
+                </details>
+                <div id="remoteRoomCredentials" hidden>
+                    <h3 id="remoteRoomCreated"></h3>
+                    <p>令牌只在创建时显示。关闭此处或离开页面前，请先保存。</p>
+                    <div class="ddns-config-grid">
+                        <label><span>设备令牌</span><span class="device-certificate-field"><input id="remoteDeviceToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteDeviceToken" aria-label="复制设备令牌">复制</button></span></label>
+                        <label><span>控制端令牌</span><span class="device-certificate-field"><input id="remoteControllerToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControllerToken" aria-label="复制控制端令牌">复制</button></span></label>
+                    </div>
+                    <button type="button" class="button" id="clearRemoteRoomCredentials">已保存，关闭</button>
+                </div>
+                <details>
+                    <summary>手机和控制端怎么接入</summary>
+                    <p>在手机远控 App 的 MoQ 版（0.1.84 或更新版本）中，打开「可选增强 → Hub 远控房间」，填入设备接入地址、房间 ID 和设备令牌。</p>
+                    <p>请通过手机能访问的 Hub HTTPS 域名打开本页，再复制设备接入地址。</p>
+                    <label><span>设备接入地址</span><span class="device-certificate-field"><input id="remoteDeviceUrl" readonly><button type="button" class="button" data-device-copy="remoteDeviceUrl" aria-label="复制设备接入地址">复制</button></span></label>
+                    <p>控制端访问本 Hub 的 <code>/api/v1/remote-control/rooms/房间ID/status</code>，以 <code>Authorization: Bearer</code> 携带控制端令牌。</p>
+                </details>
+            </div>
         </section>
 
         <section class="view-heading" data-view="tv" hidden>
@@ -1510,6 +1626,6 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
     <script type="module" src="/generated/flv-player.js?v=20260813-2"></script>
     <script type="module" src="/generated/moq-player.js?v=20260813-2"></script>
     <script type="module" src="/generated/evaluation.js?v=20260813-2"></script>
-    <script src="/app.js?v=20261022-1" defer></script>
+    <script src="/app.js?v=20261213-console" defer></script>
 </body>
 </html>

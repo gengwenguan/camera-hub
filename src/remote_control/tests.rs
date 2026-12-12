@@ -61,28 +61,33 @@ impl Hub {
         let certs = CertificateService::load(&config, Arc::new(ddns))
             .await
             .unwrap();
-        let service = Arc::new(RemoteControlService::load(config.remote_control_file).unwrap());
-        let listener = moq::listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(moq::HubIdentity(certs.clone())),
-        )
-        .await
-        .unwrap();
-        let udp = listener.local_addr().unwrap();
         let auth = Arc::new(
             WebAuth::load(
                 "admin".into(),
-                "test-password".into(),
+                config.web_password.clone(),
                 &dir.join("auth.json"),
             )
             .unwrap(),
         );
-        let app = service.clone().router(auth.clone());
+        let (app, moq_task) = super::start(
+            &config,
+            "127.0.0.1:0".parse().unwrap(),
+            certs.clone(),
+            auth.clone(),
+        )
+        .await
+        .unwrap();
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         tcp.set_nonblocking(true).unwrap();
         let tcp_addr = tcp.local_addr().unwrap();
+        // Inject an off-link TCP peer on a separate test-only mount. All real
+        // requests on the ordinary mount still get their address from the socket.
+        let off_link = app.clone().layer(Extension(ConnectInfo(
+            "203.0.113.25:12345".parse::<SocketAddr>().unwrap(),
+        )));
         let secure = app
             .clone()
+            .nest("/off-link", off_link)
             .route("/api/v1/auth/login", post(crate::auth::login))
             .layer(Extension(auth))
             .layer(Extension(TransportSecurity {
@@ -119,7 +124,7 @@ impl Hub {
             .unwrap();
         let login = client
             .post(format!("{https}/api/v1/auth/login"))
-            .json(&json!({"username": "admin", "password": "test-password"}))
+            .json(&json!({"username": "admin", "password": config.web_password}))
             .send()
             .await
             .unwrap()
@@ -132,18 +137,27 @@ impl Hub {
             .next()
             .unwrap()
             .to_owned();
+        let room_list: Value = client
+            .get(format!("{https}{ROOMS}"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let port = room_list["devicePort"].as_u64().unwrap() as u16;
+        assert_ne!(port, 0);
         Self {
             dir,
-            udp,
+            udp: SocketAddr::from(([127, 0, 0, 1], port)),
             https,
             http,
             client,
             cookie,
-            tasks: vec![
-                tcp_task,
-                plain_task,
-                tokio::spawn(moq::serve(listener, service)),
-            ],
+            tasks: vec![tcp_task, plain_task, moq_task],
         }
     }
 
@@ -399,6 +413,49 @@ async fn next_command(commands: &mut track::Ordered) -> Value {
 
 fn tap_body(id: &str, instance: &str) -> Value {
     json!({"requestId": id, "instanceId": instance, "screenEpoch": "3", "point": {"x": 0.4, "y": 0.6}})
+}
+
+#[tokio::test]
+async fn only_room_management_requires_a_trusted_tcp_peer() {
+    let hub = Hub::start().await;
+    let tokens = hub.create("front").await;
+    let scope = format!("{}/off-link{ROOMS}", hub.https);
+    for (method, suffix) in [
+        (Method::GET, ""),
+        (Method::POST, ""),
+        (Method::DELETE, "/front"),
+    ] {
+        let res = hub
+            .client
+            .request(method, format!("{scope}{suffix}"))
+            .header(header::COOKIE, &hub.cookie)
+            .header("X-Forwarded-For", "127.0.0.1")
+            .header("Forwarded", "for=127.0.0.1")
+            .json(&json!({"roomId":"unexpected","deviceId":"other"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            res.json::<Value>().await.unwrap(),
+            json!({"code":"trusted_network_required"})
+        );
+    }
+    let status = hub
+        .client
+        .get(format!("{scope}/front/status"))
+        .bearer_auth(&tokens.controller_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["roomId"], "front");
+    assert_eq!(status["connected"], false);
 }
 
 #[tokio::test]

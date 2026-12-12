@@ -2,7 +2,7 @@
 
 Hub 把控制端的 HTTPS 请求转换成设备的 MoQ 命令，再把设备执行结果返回给控制端。手机主动连接 Hub；命令、结果、就绪通知和保活都使用这条 MoQT 会话。手机所在网络只需能访问 Hub 的 UDP 端口，无需给手机申请证书或配置入站端口。
 
-Hub 支持房间管理、按需截图、单次点击，以及 H.264 屏幕视频和可选 Opus 播放音频转发。手机 APK 还需接入主动拨号并在房间命名空间发布相应轨道。房间可以在没有媒体能力时上线。
+Hub 支持房间管理、按需截图、单次点击，以及 H.264 屏幕视频和可选 Opus 播放音频转发。手机远控 MoQ APK 0.1.84 起支持主动加入房间。房间可以在没有采集授权时上线。
 
 ## 启用
 
@@ -11,18 +11,24 @@ cargo +1.95.0 build --locked --release --features remote-control --bin camera-hu
 export CAMERA_HUB_REMOTE_CONTROL_BIND='[::]:4443'
 ```
 
-启动 Hub 前设置非默认的 `CAMERA_HUB_WEB_PASSWORD`，并配置现有 Hub HTTPS 可用的域名及证书。控制端访问原 HTTPS 端口；手机访问 `moqt://<hub-domain>:4443/`（UDP），验证同一套 Hub 证书。Hub 证书续期后，新建设备连接读取更新后的证书。远控 UDP 端口需与摄像头 MoQ 的 UDP 端口分开。
+配置现有 Hub HTTPS 可用的域名及证书。控制端访问原 HTTPS 端口；手机访问 `moqt://<hub-domain>:4443/`（UDP），验证同一套 Hub 证书。Hub 证书续期后，新建设备连接读取更新后的证书。远控 UDP 端口需与摄像头 MoQ 的 UDP 端口分开。
 
 未指定 `CAMERA_HUB_REMOTE_CONTROL_BIND` 时不启用远控。普通 Cargo 默认构建不包含该 feature，可继续使用原有工具链。Android APK 从 0.5.34 起使用 Rust 1.95.0，包含该 feature 并监听 UDP 4443；控制端仍访问 HTTPS 8443。房间文件由 `CAMERA_HUB_REMOTE_CONTROL_FILE` 指定，默认 `camera-hub-state/remote-control.json`；文件仅保存令牌哈希，连接状态不持久化。
 
 ## HTTPS 接口
 
-以下路径以 `/api/v1/remote-control` 为前缀，完整契约见 [Hub 房间 OpenAPI](remote-control-openapi.yaml)。管理接口使用登录 Hub 获取的管理员会话 Cookie；控制接口使用房间 `controllerToken`，通过 `Authorization: Bearer <controllerToken>` 提交。
+登录 Hub 后，在导航菜单选择「手机远控」（`/#phone`），即可建房、复制令牌、查看在线状态和删房。0.6.0 起桌面使用侧栏，手机点击左上角菜单；工作台也提供「管理手机」快捷入口。设备令牌与控制端令牌只在创建时显示，不保存在浏览器的持久存储中。旧版 0.5.35 的入口在「DDNS / 设备接入」页。
+
+用手机能访问且证书信任的 Hub HTTPS 域名打开管理页，复制显示的设备接入地址。在手机 App 的「可选增强 → Hub 远控房间 → 配置 Hub 房间」填写该地址、房间 ID 和设备令牌。手机无需配置自己的公网域名。操作房间 API 时使用控制端令牌。
+
+以下路径以 `/api/v1/remote-control` 为前缀，完整契约见 [Hub 房间 OpenAPI](remote-control-openapi.yaml)。管理接口复用 Hub 的管理员会话 Cookie，且须从可信网络访问。Hub 根据 TCP 连接的实际对端地址判断，不采信 `Forwarded` 或 `X-Forwarded-For`。默认允许本机、与 Hub 有直连网段的专用 IPv4 对端及同一 IPv6 `/64`（或更窄的直连网段）的对端。可以通过 `CAMERA_HUB_REMOTE_CONTROL_ADMIN_NETWORKS` 增补确实受信任的网段，例如 `100.72.5.0/24,fd01:abcd::/64`。不要把来自公网的反向代理转发到可信入口，否则 Hub 看见的对端是代理而不是访问者。
+
+控制接口只检查房间 `controllerToken`，通过 `Authorization: Bearer <controllerToken>` 提交。设备的 MoQ 入口和持令牌的控制接口不受管理网段限制。
 
 | 方法与路径 | 权限 | 行为 |
 | --- | --- | --- |
 | `POST /rooms` | 管理员 | 提交 `{"roomId":"living-room","deviceId":"phone-1"}`，返回 `201` 及两个独立令牌 `deviceToken`、`controllerToken`；明文只返回这一次 |
-| `GET /rooms` | 管理员 | 返回 `rooms` 列表及连接状态 |
+| `GET /rooms` | 管理员 | 返回 `rooms` 列表、连接状态及设备连接使用的 `devicePort` |
 | `DELETE /rooms/{roomId}` | 管理员 | 删除房间并断开现有设备连接，两个令牌立即失效 |
 | `GET /rooms/{roomId}/status` | 房间控制端 | 返回 `roomId`、`deviceId`、`connected`、`snapshotSupported`、`videoSupported`、`audioSupported`；设备就绪时还返回 `instanceId` |
 | `GET /rooms/{roomId}/screen/latest.jpg` | 房间控制端 | 按需获取一张 JPEG；`X-Frame-Metadata` 中的 `instanceId`、`frameId` 和 `screenEpoch` 都属于响应正文中的这张图 |

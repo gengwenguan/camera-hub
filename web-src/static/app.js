@@ -284,6 +284,8 @@
         view: "overview",
         cameraView: "live",
         voiceView: "commands",
+        ddnsView: "status",
+        workbenchBusy: false,
         transcribeBusy: false,
         currentRecord: "",
         segmentSeconds: 600,
@@ -332,10 +334,145 @@
         "playback",
         "photos",
         "settings",
-        "evaluation",
     ]);
-    const VOICE_VIEWS = new Set(["commands", "profile", "public", "status", "aircon"]);
-    const ROOT_VIEWS = new Set(["overview", "voice", "qq", "ddns", "proxy", "tv"]);
+    const VOICE_VIEWS = new Set(["commands", "profile", "public", "status"]);
+    const DDNS_VIEWS = new Set(["status", "config", "certificates"]);
+    const ROOT_VIEWS = new Set(["overview", "voice", "qq", "ddns", "proxy", "phone", "tv", "aircon", "evaluation", "resources", "guides"]);
+
+    const mobileNavigation = window.matchMedia("(max-width: 1024px)");
+    function setNavigationOpen(open, restoreFocus = true) {
+        const active = open && mobileNavigation.matches;
+        document.body.classList.toggle("navigation-open", active);
+        $("openNavigation").setAttribute("aria-expanded", String(active));
+        $("navigationBackdrop").hidden = !active;
+        $("mainContent").inert = active;
+        document.querySelector(".topbar").inert = active;
+        if (active) {
+            $("appSidebar").setAttribute("role", "dialog");
+            $("appSidebar").setAttribute("aria-modal", "true");
+            $("closeNavigation").focus();
+        } else {
+            $("appSidebar").removeAttribute("role");
+            $("appSidebar").removeAttribute("aria-modal");
+            if (restoreFocus && mobileNavigation.matches) $("openNavigation").focus();
+        }
+    }
+    $("openNavigation").addEventListener("click", () => setNavigationOpen(true));
+    $("closeNavigation").addEventListener("click", () => setNavigationOpen(false));
+    $("navigationBackdrop").addEventListener("click", () => setNavigationOpen(false));
+    const resetNavigation = () => setNavigationOpen(false, false);
+    if (mobileNavigation.addEventListener) mobileNavigation.addEventListener("change", resetNavigation);
+    else mobileNavigation.addListener(resetNavigation);
+    document.addEventListener("keydown", event => {
+        if (!document.body.classList.contains("navigation-open")) return;
+        if (event.key === "Escape") {
+            event.preventDefault();
+            setNavigationOpen(false);
+        }
+        if (event.key !== "Tab") return;
+        const elements = Array.from($("appSidebar").querySelectorAll("a, button"))
+            .filter(element => element.getClientRects().length && !element.disabled);
+        const first = elements[0], last = elements[elements.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault(); first.focus();
+        }
+    });
+    document.querySelector(".skip-link").addEventListener("click", event => {
+        event.preventDefault();
+        $("mainContent").focus();
+    });
+    function applyTheme(theme) {
+        document.body.dataset.theme = theme;
+        const next = theme === "dark" ? "浅色" : "深色";
+        $("themeToggle").textContent = next;
+        $("themeToggle").setAttribute("aria-label", `切换为${next}外观`);
+    }
+    try { applyTheme(localStorage.getItem("hub.theme") === "light" ? "light" : "dark"); }
+    catch (_) { applyTheme("dark"); }
+    $("themeToggle").addEventListener("click", () => {
+        const theme = document.body.dataset.theme === "dark" ? "light" : "dark";
+        applyTheme(theme);
+        try { localStorage.setItem("hub.theme", theme); } catch (_) {}
+    });
+
+    async function overviewRequest(path) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 6000);
+        try {
+            return await (path === "/api/v1/remote-control/rooms" ? roomRequest : api)(
+                path, { signal: controller.signal });
+        }
+        finally { clearTimeout(timeout); }
+    }
+
+    async function loadWorkbench() {
+        if (state.workbenchBusy) return;
+        state.workbenchBusy = true;
+        try {
+            const [rooms, tv, services] = await Promise.allSettled([
+                location.protocol === "https:"
+                    ? overviewRequest("/api/v1/remote-control/rooms")
+                    : Promise.reject(new Error("https_required")),
+                overviewRequest("/api/v1/tv"),
+                overviewRequest("/api/v1/components"),
+            ]);
+            const notices = [];
+            const issue = (text, view) => notices.push({ text, view });
+            const roomList = rooms.status === "fulfilled" && Array.isArray(rooms.value?.rooms) ? rooms.value.rooms : null;
+            if (roomList) {
+                const online = roomList.filter(room => room.connected).length;
+                $("phoneMetric").textContent = String(online);
+                $("phoneMetricDetail").textContent = `共 ${roomList.length} 个房间 · 表示连接就绪`;
+                if (online < roomList.length) issue(`${roomList.length - online} 个手机房间等待连接`, "phone");
+            } else {
+                $("phoneMetric").textContent = "—";
+                $("phoneMetricDetail").textContent = location.protocol !== "https:" ? "请使用 HTTPS 查看" : "房间服务不可用或无访问权限";
+                issue("手机房间状态暂不可用", "phone");
+            }
+            const television = tv.status === "fulfilled" ? tv.value?.tv : null;
+            if (television) {
+                const status = television.status || {}, config = television.config || {};
+                $("tvMetric").textContent = status.service_online ? "可连接" : !config.host ? "未配置" :
+                    !config.enabled ? "未检测" : "待连接";
+                $("tvMetricDetail").textContent = config.enabled ? "自动检测与恢复已启用" : "自动守护已关闭";
+                if (config.enabled && status.last_error) issue("电视守护需要检查", "tv");
+                if (status.phase === "capture_unavailable") issue("电视控制可用，截图暂不可用", "tv");
+                if (status.phase === "capture_stalled") issue("电视截图停止更新", "tv");
+            } else {
+                $("tvMetric").textContent = "—";
+                $("tvMetricDetail").textContent = "检测状态暂不可用";
+                issue("电视状态暂不可用", "tv");
+            }
+            const labels = {
+                hub: ["Hub 主服务", "resources"], media: ["媒体服务", "camera/live"],
+                voice: ["语音识别", "voice/status"], tts: ["语音合成", "voice/status"],
+                ir: ["红外服务", "aircon"], ddns: ["DDNS", "ddns/status"],
+                ai: ["AI 检测", "camera/settings"], qq: ["QQ 机器人", "qq"],
+            };
+            const components = services.status === "fulfilled" ? services.value?.components : null;
+            const entries = components ? Object.entries(components)
+                .filter(([, value]) => value && typeof value === "object" && typeof value.running === "boolean") : [];
+            $("resourceServices").innerHTML = entries.map(([name, component]) => {
+                const [label, view] = labels[name] || [name, "resources"];
+                const abnormal = component.desired_running && (!component.running || !component.healthy);
+                const status = abnormal ? "需要检查" : component.running ?
+                    (component.healthy ? "运行正常" : "运行中 · 等待就绪") : "已停止";
+                if (abnormal) issue(`${label}未就绪`, view);
+                return `<div class="service-row"><div><strong>${esc(label)}</strong><p>${component.pid ? `PID ${esc(component.pid)}` : "后台组件"}</p></div><span class="chip ${abnormal ? "offline" : component.healthy ? "active" : ""}">${status}</span><a href="#${view}">查看 →</a></div>`;
+            }).join("") || '<div class="empty">当前未取得组件状态，可在各功能页面查看详情。</div>';
+            if (!components) issue("后台组件状态暂不可用", "resources");
+            const offline = state.devices.filter(device => !device.online).length;
+            if (offline) issue(`${offline} 台摄像头离线`, "camera/live");
+            if (state.ai?.enabled && (state.ai.last_error || state.ai.last_snapshot_error)) issue("AI 检测有异常记录", "camera/settings");
+            $("workbenchAttention").innerHTML = notices.length ? notices.map(item =>
+                `<a href="#${item.view}">${esc(item.text)} <span aria-hidden="true">→</span></a>`).join("") :
+                '<span class="muted">本次设备与组件检查未发现需要处理的异常。</span>';
+        } finally {
+            state.workbenchBusy = false;
+        }
+    }
 
     // Android 9 devices may ship WebView versions without structuredClone.
     const cloneJson = (value) => {
@@ -404,6 +541,7 @@
             renderDevices();
             renderDeviceSelect();
             renderSettings(settings, ai);
+            if (state.view === "overview" || state.view === "resources") loadWorkbench();
             await loadDays();
             if (state.view === "photos") await loadPhotos();
             ui.updated.textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -422,7 +560,7 @@
         const recording = state.media.filter((item) => item.recording).length;
         const bytes = state.media.reduce((sum, item) => sum + Number(item.bytes || 0), 0);
         ui.online.textContent = String(online);
-        ui.total.textContent = `共 ${state.devices.length} 台已注册设备`;
+        ui.total.textContent = `共 ${state.devices.length} 台摄像头`;
         ui.recording.textContent = String(recording);
         ui.bytes.textContent = formatBytes(bytes);
         ui.uptime.textContent = formatDuration(Number(health.uptime_seconds || 0));
@@ -679,7 +817,7 @@
             ui.deleteVoiceReference.disabled = profileRevision === 0;
         }
 
-        if (!state.voiceDirty && !state.voiceProfileBusy) {
+        if (!state.voiceDirty && !state.voiceProfileBusy && !ui.voiceForm.contains(document.activeElement)) {
             state.voiceConfig = cloneJson(config);
             ui.voiceEnabled.checked = !!config.enabled;
             ui.voiceCaptureDevice.value = config.capture_device || "hw:0,0";
@@ -1544,6 +1682,10 @@
     }
 
     function renderVoiceCommands(commands) {
+        const opened = new Set(Array.from(
+            ui.voiceCommandList.querySelectorAll(".voice-command[open]"),
+            row => row.querySelector('[data-voice-field="id"]').value,
+        ));
         if (!commands.length) {
             ui.voiceCommandList.innerHTML = '<div class="empty">暂无语音命令</div>';
             return;
@@ -1551,7 +1693,12 @@
         ui.voiceCommandList.innerHTML = commands.map((command, index) => {
             const phrases = voiceCommandPhrases(command);
             return `
-                <article class="voice-command" data-command-index="${index}">
+                <details class="voice-command" data-command-index="${index}" ${opened.has(command.id) ? "open" : ""}>
+                <summary>
+                    <strong>${esc(phrases[0] || "未命名命令")}</strong>
+                    <span>${command.enabled ? "已启用" : "已停用"} · ${phrases.length} 种说法</span>
+                    <span class="command-edit-label">编辑</span>
+                </summary>
                 <header>
                     <label class="toggle">
                         <input type="checkbox" data-voice-field="enabled"
@@ -1608,8 +1755,17 @@
                                value="${Number(command.cooldown_ms || 500)}" required></label>
                 </div>
                 <input data-voice-field="id" type="hidden" value="${esc(command.id)}">
-            </article>`;
+            </details>`;
         }).join("");
+    }
+
+    function syncVoiceCommandSummary(row) {
+        if (!row) return;
+        const phrases = Array.from(row.querySelectorAll("[data-voice-phrase]"))
+            .map(input => input.value.trim()).filter(Boolean);
+        row.querySelector("summary strong").textContent = phrases[0] || "未命名命令";
+        row.querySelector("summary > span").textContent =
+            `${row.querySelector('[data-voice-field="enabled"]').checked ? "已启用" : "已停用"} · ${phrases.length} 种说法`;
     }
 
     function renderVoiceEvents(events) {
@@ -1676,6 +1832,7 @@
             });
             state.voiceConfig = cloneJson(body.config);
             state.voiceDirty = false;
+            $("voiceSaveState").textContent = "已保存";
             showToast("语音控制配置已保存");
             await loadVoice(true);
         } catch (error) {
@@ -1701,7 +1858,9 @@
             cooldown_ms: 500,
         });
         state.voiceDirty = true;
+        $("voiceSaveState").textContent = "有未保存更改";
         renderVoiceCommands(commands);
+        if (ui.voiceCommandList.lastElementChild) ui.voiceCommandList.lastElementChild.open = true;
         ui.voiceCommandList.lastElementChild?.querySelector(
             "[data-voice-phrase]",
         )?.focus();
@@ -2456,6 +2615,110 @@
         } catch (error) { message.textContent = error.message; }
     }
 
+    const remoteRoomsPath = "/api/v1/remote-control/rooms";
+    let remoteRoomsBusy = false;
+
+    async function roomRequest(path, options) {
+        const response = await fetch(path, { cache: "no-store", ...options });
+        const body = await response.json().catch(() => null);
+        if (response.ok) return body;
+        const text = {
+            trusted_network_required: "请连接 Hub 的同一局域网，或受信任的 VPN 后再管理房间。",
+            room_exists: "这个房间 ID 已存在。",
+            invalid_room_or_device: "请检查房间和设备 ID 的格式。",
+            room_not_found: "该房间已不存在，请刷新列表。",
+        }[body?.code] || ([401, 404].includes(response.status)
+            ? "房间服务未启用，或登录已过期。请检查服务状态，必要时重新登录。"
+            : `房间请求失败（HTTP ${response.status}）。`);
+        throw new Error(text);
+    }
+
+    async function refreshRemoteRooms() {
+        const { rooms, devicePort } = await roomRequest(remoteRoomsPath);
+        $("remoteDeviceUrl").value = `moqt://${location.hostname}:${devicePort}`;
+        $("remoteRoomList").innerHTML = rooms.map((room) => {
+            const features = [room.snapshotSupported && "截图", room.videoSupported && "视频", room.audioSupported && "音频"].filter(Boolean);
+            return `<div class="device-service-row">
+                <div><strong>${esc(room.roomId)}</strong><p>设备：${esc(room.deviceId)}</p></div>
+                <div><strong>${room.connected ? "设备在线" : "等待设备连接"}</strong>
+                    ${features.length ? `<p><small>已声明：${features.join(" · ")}；实际可用性以手机授权为准</small></p>` : ""}</div>
+                <button class="button danger" type="button" data-delete-room="${esc(room.roomId)}">删除</button>
+            </div>`;
+        }).join("") || '<div class="empty">还没有远控房间。</div>';
+        $("remoteRooms").hidden = false;
+        $("remoteRoomsStatus").textContent = `${rooms.filter(room => room.connected).length} 台设备在线 · ${rooms.length} 个房间`;
+    }
+
+    async function loadRemoteRooms() {
+        if (remoteRoomsBusy) return;
+        if (location.protocol !== "https:") {
+            $("remoteRoomsStatus").textContent = "请使用 Hub 的 HTTPS 地址管理房间。";
+            return;
+        }
+        remoteRoomsBusy = true;
+        try { await refreshRemoteRooms(); }
+        catch (error) {
+            $("remoteRoomsStatus").textContent = error.message;
+            $("remoteRooms").hidden = true;
+        } finally { remoteRoomsBusy = false; }
+    }
+
+    function clearRemoteRoomCredentials() {
+        $("remoteDeviceToken").value = "";
+        $("remoteControllerToken").value = "";
+        $("remoteRoomCreated").textContent = "";
+        $("remoteRoomCredentials").hidden = true;
+        $("createRemoteRoom").disabled = false;
+    }
+
+    $("reloadRemoteRooms").addEventListener("click", loadRemoteRooms);
+    $("clearRemoteRoomCredentials").addEventListener("click", clearRemoteRoomCredentials);
+    $("remoteRoomForm").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (remoteRoomsBusy || !$("remoteRoomCredentials").hidden) return;
+        remoteRoomsBusy = true;
+        $("createRemoteRoom").disabled = true;
+        const form = event.currentTarget;
+        try {
+            const result = await roomRequest(remoteRoomsPath, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(Object.fromEntries(new FormData(form))),
+            });
+            if (state.view === "phone") {
+                $("remoteRoomCreated").textContent = `房间 ${result.roomId} 已创建`;
+                $("remoteDeviceToken").value = result.deviceToken;
+                $("remoteControllerToken").value = result.controllerToken;
+                $("remoteRoomCredentials").hidden = false;
+            } else {
+                showToast("房间已创建。若未保存令牌，请删除该房间后重新创建。");
+            }
+            form.reset();
+            await refreshRemoteRooms();
+        } catch (error) { handleError(error); }
+        finally {
+            remoteRoomsBusy = false;
+            $("createRemoteRoom").disabled = !$("remoteRoomCredentials").hidden;
+        }
+    });
+    $("remoteRoomList").addEventListener("click", async (event) => {
+        const button = event.target.closest("[data-delete-room]");
+        if (!button || remoteRoomsBusy) return;
+        const id = button.dataset.deleteRoom;
+        if (!confirm(`删除房间 ${id}？设备会断开，两个令牌都会失效。`)) return;
+        remoteRoomsBusy = true;
+        button.disabled = true;
+        try {
+            await roomRequest(`${remoteRoomsPath}/${encodeURIComponent(id)}`, { method: "DELETE" });
+            if ($("remoteRoomCreated").textContent === `房间 ${id} 已创建`) clearRemoteRoomCredentials();
+            await refreshRemoteRooms();
+        } catch (error) { handleError(error); }
+        finally {
+            button.disabled = false;
+            remoteRoomsBusy = false;
+        }
+    });
+
     $("reloadDeviceServices").addEventListener("click", () => loadDeviceServices());
     $("showCertificateToken").addEventListener("click", () => {
         const input = $("deviceCertificateToken");
@@ -2467,7 +2730,7 @@
         button.addEventListener("click", async () => {
             try {
                 await navigator.clipboard.writeText($(button.dataset.deviceCopy).value);
-                showToast({"deviceHubUrl": "已复制 Hub 地址", "deviceSyncUrl": "已复制同步 API URL", "deviceCertificateToken": "已复制 Token"}[button.dataset.deviceCopy]);
+                showToast("已复制到剪贴板");
             }
             catch (error) { handleError(error); }
         });
@@ -4329,7 +4592,15 @@
             .replace(/'/g, "&#039;");
     }
 
-    ui.refresh.addEventListener("click", () => refreshAll());
+    ui.refresh.addEventListener("click", () => {
+        refreshAll();
+        if (state.view === "phone") loadRemoteRooms();
+        if (state.view === "ddns") loadDdns();
+        if (state.view === "voice" || state.view === "aircon") loadVoice();
+        if (state.view === "qq") loadQq();
+        if (state.view === "tv") loadTv();
+        if (state.view === "proxy") loadHttpProxy();
+    });
     ui.settingsForm.addEventListener("input", () => {
         state.settingsDirty = true;
         setSettingsStatus("有未保存更改");
@@ -4339,9 +4610,19 @@
         state.settingsDirty = false;
         await refreshAll(true);
     });
-    ui.voiceForm.addEventListener("input", () => {
+    ui.voiceForm.addEventListener("input", event => {
         state.voiceDirty = true;
+        $("voiceSaveState").textContent = "有未保存更改";
+        syncVoiceCommandSummary(event.target.closest(".voice-command"));
     });
+    // Invalid fields inside collapsed editors must become visible before browser focus.
+    document.querySelectorAll("form").forEach(form => form.addEventListener("invalid", event => {
+        let details = event.target.closest("details");
+        while (details) {
+            details.open = true;
+            details = details.parentElement?.closest("details");
+        }
+    }, true));
     ui.voicePlaybackVolume.addEventListener("input", () => {
         ui.voicePlaybackVolumeValue.textContent = `${ui.voicePlaybackVolume.value}%`;
     });
@@ -4472,6 +4753,7 @@
     ui.reloadVoice.addEventListener("click", async () => {
         state.voiceDirty = false;
         await loadVoice();
+        $("voiceSaveState").textContent = "修改后请保存";
     });
     ui.addVoiceCommand.addEventListener("click", addVoiceCommand);
     ui.recordVoiceReference.addEventListener("click", startVoiceReferenceRecording);
@@ -4504,6 +4786,10 @@
             testVoiceCommand(id, false);
         } else if (button.dataset.voiceAction === "request") {
             testVoiceCommand(id, true);
+        }
+        if (state.voiceDirty) {
+            $("voiceSaveState").textContent = "有未保存更改";
+            syncVoiceCommandSummary(row);
         }
     });
     ui.qqForm.addEventListener("input", () => {
@@ -4663,6 +4949,8 @@
 
     function resolveView(view) {
         const requested = String(view || "").replace(/^#/, "");
+        if (requested === "voice/aircon") return "aircon";
+        if (requested === "camera/evaluation") return "evaluation";
         if (requested === "camera") return state.cameraView;
         if (requested.startsWith("camera/")) {
             const cameraView = requested.slice("camera/".length);
@@ -4674,6 +4962,11 @@
             state.voiceView = VOICE_VIEWS.has(voiceView) ? voiceView : state.voiceView;
             return "voice";
         }
+        if (requested.startsWith("ddns/")) {
+            const ddnsView = requested.slice("ddns/".length);
+            state.ddnsView = DDNS_VIEWS.has(ddnsView) ? ddnsView : state.ddnsView;
+            return "ddns";
+        }
         if (CAMERA_VIEWS.has(requested) || ROOT_VIEWS.has(requested)) return requested;
         return "overview";
     }
@@ -4681,6 +4974,7 @@
     function canonicalViewHash(view) {
         if (CAMERA_VIEWS.has(view)) return `camera/${view}`;
         if (view === "voice") return `voice/${state.voiceView}`;
+        if (view === "ddns") return `ddns/${state.ddnsView}`;
         return view;
     }
 
@@ -4703,18 +4997,20 @@
             window.CameraHubEvaluation?.stop();
         }
         if (target !== "photos") closePhoto();
+        if (state.view === "phone" && target !== "phone") clearRemoteRoomCredentials();
         state.view = target;
         if (cameraActive) state.cameraView = target;
         document.querySelectorAll("[data-view]").forEach((section) => {
             section.hidden = section.dataset.view !== target;
         });
-        document.querySelectorAll("[data-view-target]").forEach((button) => {
+        document.querySelectorAll(".section-nav [data-view-target]").forEach((button) => {
             const active = button.dataset.viewTarget === topLevelTarget;
             button.classList.toggle("active", active);
             button.setAttribute("aria-current", active ? "page" : "false");
         });
         ui.cameraSubnav.hidden = !cameraActive;
         ui.voiceSubnav.hidden = !voiceActive;
+        $("ddnsSubnav").hidden = target !== "ddns";
         document.querySelectorAll("[data-camera-view-target]").forEach((button) => {
             const active = button.dataset.cameraViewTarget === target;
             button.classList.toggle("active", active);
@@ -4728,9 +5024,32 @@
             button.classList.toggle("active", active);
             button.setAttribute("aria-selected", active ? "true" : "false");
         });
-        centerNavigationButton(
-            document.querySelector(`[data-view-target="${topLevelTarget}"]`),
-        );
+        document.querySelectorAll("[data-ddns-view]").forEach(section => {
+            section.hidden = target !== "ddns" || section.dataset.ddnsView !== state.ddnsView;
+        });
+        document.querySelectorAll("[data-ddns-view-target]").forEach(button => {
+            const active = button.dataset.ddnsViewTarget === state.ddnsView;
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-selected", String(active));
+        });
+        const subnav = cameraActive ? ui.cameraSubnav : voiceActive ? ui.voiceSubnav :
+            target === "ddns" ? $("ddnsSubnav") : null;
+        if (subnav) document.querySelector(`.view-heading[data-view="${target}"]`)?.after(subnav);
+        const labels = {
+            overview: ["控制台", "工作台"], camera: ["设备与媒体", "摄像头"],
+            phone: ["设备与媒体", "手机远控"], tv: ["设备与媒体", "电视控制"],
+            aircon: ["设备与媒体", "空调控制"], voice: ["交互与通知", "语音"],
+            qq: ["交互与通知", "QQ 机器人"], ddns: ["网络与系统", "DDNS"],
+            proxy: ["网络与系统", "HTTP 代理"], resources: ["网络与系统", "服务与资源"],
+            evaluation: ["开发与诊断", "协议评测"], guides: ["开发与诊断", "接口与接入"],
+        };
+        const [group, label] = labels[topLevelTarget];
+        $("locationGroup").textContent = group;
+        $("locationPage").textContent = label;
+        document.title = `${label} · camera-hub`;
+        const wasOpen = document.body.classList.contains("navigation-open");
+        setNavigationOpen(false, false);
+        if (wasOpen) $("mainContent").focus({ preventScroll: true });
         if (cameraActive) {
             centerNavigationButton(
                 document.querySelector(`[data-camera-view-target="${target}"]`),
@@ -4741,19 +5060,23 @@
                 document.querySelector(`[data-voice-view-target="${state.voiceView}"]`),
             );
         }
+        if (target === "ddns") centerNavigationButton(
+            document.querySelector(`[data-ddns-view-target="${state.ddnsView}"]`));
         const canonicalHash = canonicalViewHash(target);
-        if (updateHash || location.hash.slice(1) !== canonicalHash) {
-            history.replaceState(null, "", `#${canonicalHash}`);
+        if (location.hash.slice(1) !== canonicalHash) {
+            history[updateHash ? "pushState" : "replaceState"](null, "", `#${canonicalHash}`);
         }
         if (target === "playback") requestAnimationFrame(resizeTimeline);
         if (target === "photos") loadPhotos();
-        if (target === "voice") loadVoice(true);
+        if (target === "voice" || target === "aircon") loadVoice(true);
         if (target === "qq") loadQq(true);
         if (target === "ddns") loadDdns(true);
         if (target === "proxy") loadHttpProxy(true);
+        if (target === "phone") loadRemoteRooms();
         if (target === "tv") loadTv(true);
         if (target === "evaluation") window.CameraHubEvaluation?.refreshDevices();
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        if (target === "overview" || target === "resources") loadWorkbench();
+        window.scrollTo({ top: 0, behavior: "auto" });
     }
 
     document.querySelectorAll("[data-view-target]").forEach((button) => {
@@ -4767,6 +5090,9 @@
             activateView(`voice/${button.dataset.voiceViewTarget}`);
         });
     });
+    document.querySelectorAll("[data-ddns-view-target]").forEach(button => {
+        button.addEventListener("click", () => activateView(`ddns/${button.dataset.ddnsViewTarget}`));
+    });
     window.addEventListener("hashchange", () => {
         activateView(location.hash.slice(1), false);
     });
@@ -4778,14 +5104,15 @@
     setInterval(updateLiveClock, 50);
     setInterval(() => refreshAll(true), 10_000);
     setInterval(() => {
-        if (state.view === "voice") loadVoice(true);
+        if (state.view === "voice" || state.view === "aircon") loadVoice(true);
         if (state.view === "qq" && !state.qqDirty) loadQq(true);
         if (state.view === "ddns") loadDdns(true);
         if (state.view === "proxy" && !state.httpProxyDirty) loadHttpProxy(true);
+        if (state.view === "phone") loadRemoteRooms();
         if (state.view === "tv") loadTv(true);
     }, 5_000);
     setInterval(() => {
-        if (state.view === "voice" && state.voiceAssetsInstalling) {
+        if ((state.view === "voice" || state.view === "aircon") && state.voiceAssetsInstalling) {
             loadVoiceAssets(true);
         }
     }, 1_000);
