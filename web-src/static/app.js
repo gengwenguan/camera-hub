@@ -2642,7 +2642,10 @@
                 <div><strong>${esc(room.roomId)}</strong><p>设备：${esc(room.deviceId)}</p></div>
                 <div><strong>${room.connected ? "设备在线" : "等待设备连接"}</strong>
                     ${features.length ? `<p><small>已声明：${features.join(" · ")}；实际可用性以手机授权为准</small></p>` : ""}</div>
-                <button class="button danger" type="button" data-delete-room="${esc(room.roomId)}">删除</button>
+                <div class="settings-actions">
+                    <a class="button primary" href="/phone-control?room=${encodeURIComponent(room.roomId)}" target="_blank" rel="noopener">进入远控</a>
+                    <button class="button danger" type="button" data-delete-room="${esc(room.roomId)}">删除</button>
+                </div>
             </div>`;
         }).join("") || '<div class="empty">还没有远控房间。</div>';
         $("remoteRooms").hidden = false;
@@ -2666,6 +2669,7 @@
     function clearRemoteRoomCredentials() {
         $("remoteDeviceToken").value = "";
         $("remoteControllerToken").value = "";
+        $("remoteControlUrl").value = "";
         $("remoteRoomCreated").textContent = "";
         $("remoteRoomCredentials").hidden = true;
         $("createRemoteRoom").disabled = false;
@@ -2689,6 +2693,7 @@
                 $("remoteRoomCreated").textContent = `房间 ${result.roomId} 已创建`;
                 $("remoteDeviceToken").value = result.deviceToken;
                 $("remoteControllerToken").value = result.controllerToken;
+                $("remoteControlUrl").value = `${location.origin}/phone-control?room=${encodeURIComponent(result.roomId)}#token=${encodeURIComponent(result.controllerToken)}`;
                 $("remoteRoomCredentials").hidden = false;
             } else {
                 showToast("房间已创建。若未保存令牌，请删除该房间后重新创建。");

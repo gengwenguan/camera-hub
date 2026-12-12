@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="referrer" content="no-referrer">
+    <meta name="theme-color" content="#0c1013">
+    <title>手机远控 · Hub 中继</title>
+    <link rel="stylesheet" href="/phone-control.css">
+    <script type="module" src="/phone-control.js"></script>
+</head>
+<body>
+<header class="topbar">
+    <button id="connection" class="connection" type="button" data-ready="false" aria-haspopup="dialog" aria-controls="controlPanel">
+        <span class="status-dot" aria-hidden="true"></span>
+        <strong>手机远控</strong><span id="connectionText">未连接</span>
+        <span id="modeSummary" class="mode-summary">中继 · 视频</span>
+    </button>
+</header>
+<main class="workspace">
+    <section class="viewer" aria-label="远程手机">
+        <div id="screenStage" class="screen-stage">
+            <div id="screenShell" class="screen-shell">
+                <canvas id="screen" width="1" height="1" hidden aria-label="远程手机画面，点击可操作"></canvas>
+                <div class="live-metrics" id="liveMetrics" hidden aria-label="画面性能">
+                    <span><small>端到端延时</small><b>—</b></span>
+                    <span><small>实际帧率</small><b id="liveFrameRate">—</b></span>
+                    <span><small>接收码率</small><b id="liveBitrate">—</b></span>
+                </div>
+                <p id="empty" class="screen-empty">等待手机画面</p>
+            </div>
+        </div>
+        <div class="viewer-feedback">
+            <p id="notice" role="status"></p>
+            <p id="action" role="status"></p>
+        </div>
+    </section>
+    <nav class="device-controls" aria-label="远控工具栏">
+        <button class="tool-button" type="button" disabled title="中继暂不支持返回操作">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg><span>返回</span>
+        </button>
+        <button class="tool-button" type="button" disabled title="中继暂不支持主屏操作">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/></svg><span>主屏</span>
+        </button>
+        <button class="tool-button" type="button" disabled title="中继暂不支持最近任务操作">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>最近任务</span>
+        </button>
+        <button id="focusMode" class="tool-button" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></svg><span>专注</span>
+        </button>
+        <button id="openPanel" class="tool-button" type="button" aria-haspopup="dialog" aria-controls="controlPanel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 12h14M5 19h14"/></svg><span>更多</span>
+        </button>
+    </nav>
+</main>
+<button id="restoreControls" class="restore-controls" type="button" hidden>显示控制</button>
+<dialog id="controlPanel" class="control-panel" aria-labelledby="panelTitle">
+    <header class="panel-header"><h2 id="panelTitle">手机远控</h2><button id="closePanel" class="close-button" type="button" aria-label="关闭面板">×</button></header>
+    <div class="panel-tabs" role="tablist" aria-label="控制面板">
+        <button id="settingsTab" type="button" role="tab" data-panel-tab="settings" aria-controls="settingsPanel" aria-selected="true">设置</button>
+        <button id="statusTab" type="button" role="tab" data-panel-tab="status" aria-controls="statusPanel" aria-selected="false" tabindex="-1">状态</button>
+        <button id="helpTab" type="button" role="tab" data-panel-tab="help" aria-controls="helpPanel" aria-selected="false" tabindex="-1">帮助</button>
+    </div>
+    <div class="panel-body">
+        <section id="settingsPanel" role="tabpanel" aria-labelledby="settingsTab">
+            <form id="connectForm" autocomplete="off">
+                <label>房间 ID<input id="room" maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
+                <label>控制端令牌<input id="token" type="password" autocomplete="off" pattern="[A-Fa-f0-9]{64}" required></label>
+                <button id="connect" class="secondary-button" type="submit">连接</button>
+            </form>
+            <p class="hint" id="credentialHint">填写控制端令牌，或打开手机提供的完整控制链接。</p>
+            <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
+            <div class="setting-row"><span>播放声音</span><button id="sound" class="secondary-button" type="button" disabled aria-pressed="false">开启声音</button></div>
+            <p id="audioStatus" class="hint"></p>
+            <div class="quick-actions">
+                <button id="refresh" class="secondary-button" type="button" disabled>刷新截图</button>
+                <button id="browserFullscreen" class="secondary-button" type="button">浏览器全屏</button>
+                <button id="disconnect" class="secondary-button" type="button" disabled>断开连接</button>
+                <button id="reconnect" class="secondary-button" type="button" hidden>重新连接</button>
+            </div>
+            <p id="fullscreenHint" class="hint"></p>
+            <p class="hint">点击画面可操作；中继暂不支持滑动、返回、主屏和最近任务。</p>
+        </section>
+        <section id="statusPanel" role="tabpanel" aria-labelledby="statusTab" hidden>
+            <dl class="status-grid">
+                <dt>房间</dt><dd id="roomLabel">—</dd>
+                <dt>连接</dt><dd id="status" role="status" aria-live="polite">填写房间和令牌后连接。</dd>
+                <dt>连接方式</dt><dd>Hub 中继</dd>
+                <dt>画面分辨率</dt><dd id="resolutionStatus">—</dd>
+                <dt>实际帧率</dt><dd id="frameRateStatus">—</dd>
+                <dt>接收码率</dt><dd id="bitrateStatus">—</dd>
+                <dt>端到端延时</dt><dd>暂未测量</dd>
+            </dl>
+            <p class="hint">帧率与码率统计最近 3 秒的画面绘制及收到的媒体数据。中继尚未校准手机与浏览器时钟，因此不显示端到端延时估值。</p>
+        </section>
+        <section id="helpPanel" class="help-panel" role="tabpanel" aria-labelledby="helpTab" hidden>
+            <p>点击远程画面即可点按手机。视频持续更新；截图可手动刷新，点击操作完成后也会刷新。</p>
+            <p>中继当前仅支持单次点击，滑动与长按不会发送动作；底部返回、主屏、最近任务暂不可用。</p>
+            <p>「专注」隐藏工具栏，让画面等比放大；「显示控制」恢复工具栏。手机横屏观看会自动进入专注模式。</p>
+            <p>视频需要支持 WebCodecs 的 HTTPS 浏览器，不支持时使用截图。声音需 Android 10+ 被控手机允许采集应用播放声音。</p>
+            <p>离开页面或进入后台会释放连接。回来后在「更多 → 设置」中重新连接。完整控制链接含访问凭据，请仅分享给使用者。</p>
+        </section>
+    </div>
+</dialog>
+</body>
+</html>

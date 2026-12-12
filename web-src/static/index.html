@@ -1190,7 +1190,7 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
         <section class="view-heading" data-view="phone" hidden>
             <p class="eyebrow">PHONE CONTROL</p>
             <h1>手机远控</h1>
-            <p>创建房间后，手机可主动连接 Hub。你可以在这里查看设备是否在线和支持的能力。</p>
+            <p>手机主动连接 Hub 后，点击「进入远控」，使用控制端令牌收看画面并点击操作。</p>
         </section>
 
         <section class="panel phone-room-panel" data-view="phone" hidden aria-labelledby="remoteRoomsHeading">
@@ -1219,11 +1219,13 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
                         <label><span>设备令牌</span><span class="device-certificate-field"><input id="remoteDeviceToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteDeviceToken" aria-label="复制设备令牌">复制</button></span></label>
                         <label><span>控制端令牌</span><span class="device-certificate-field"><input id="remoteControllerToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControllerToken" aria-label="复制控制端令牌">复制</button></span></label>
                     </div>
+                    <label><span>可直接打开的控制链接</span><span class="device-certificate-field"><input id="remoteControlUrl" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControlUrl" aria-label="复制控制链接">复制</button></span></label>
+                    <p><small>链接包含控制端令牌，接收者打开即可控制本房间，无需 Hub 管理员登录。请仅提供给需要控制这台手机的人。</small></p>
                     <button type="button" class="button" id="clearRemoteRoomCredentials">已保存，关闭</button>
                 </div>
                 <details>
                     <summary>手机和控制端怎么接入</summary>
-                    <p>在手机远控 App 的 MoQ 版（0.1.84 或更新版本）中，打开「可选增强 → Hub 远控房间」，填入设备接入地址、房间 ID 和设备令牌。</p>
+                    <p>在手机远控 App 的 MoQ 版中，打开「Hub 中继 → 配置 Hub 房间」，填入设备接入地址、房间 ID 和设备令牌。0.1.86 起再填写本 Hub 的 HTTPS 地址与控制端令牌，手机首页即可显示、复制控制链接。</p>
                     <p>请通过手机能访问的 Hub HTTPS 域名打开本页，再复制设备接入地址。</p>
                     <label><span>设备接入地址</span><span class="device-certificate-field"><input id="remoteDeviceUrl" readonly><button type="button" class="button" data-device-copy="remoteDeviceUrl" aria-label="复制设备接入地址">复制</button></span></label>
                     <p>控制端访问本 Hub 的 <code>/api/v1/remote-control/rooms/房间ID/status</code>，以 <code>Authorization: Bearer</code> 携带控制端令牌。</p>

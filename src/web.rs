@@ -12,6 +12,26 @@ const ICON_SVG: &str = include_str!("../web/favicon.svg");
 const VOICE_STUDIO: &str = include_str!("../web/voice-studio.html");
 const VOICE_STUDIO_APP: &str = include_str!("../web/voice-studio.js");
 const VOICE_STUDIO_STYLE: &str = include_str!("../web/voice-studio.css");
+const PHONE_CONTROL: &str = include_str!("../web/phone-control.html");
+const PHONE_CONTROL_APP: &str = include_str!("../web/phone-control.js");
+const PHONE_CONTROL_STYLE: &str = include_str!("../web/phone-control.css");
+const PHONE_STREAM: &str = include_str!("../web/phone-stream.js");
+
+pub async fn phone_control() -> impl IntoResponse {
+    ([(CACHE_CONTROL, "no-store")], Html(PHONE_CONTROL))
+}
+
+pub async fn phone_control_app() -> Response {
+    static_response("application/javascript; charset=utf-8", PHONE_CONTROL_APP)
+}
+
+pub async fn phone_control_style() -> Response {
+    static_response("text/css; charset=utf-8", PHONE_CONTROL_STYLE)
+}
+
+pub async fn phone_stream() -> Response {
+    static_response("application/javascript; charset=utf-8", PHONE_STREAM)
+}
 
 pub async fn index() -> impl IntoResponse {
     (

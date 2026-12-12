@@ -177,6 +177,13 @@ pub async fn require_auth(request: Request, next: Next) -> Response {
                 .into_response();
         }
     }
+    if phone_control_path(request.uri().path()) && !transport.secure {
+        return https_redirect(
+            request.headers(),
+            request.uri().path_and_query().map(|v| v.as_str()),
+            transport.tls_port,
+        );
+    }
     if public_path(request.method().as_str(), request.uri().path()) {
         return next.run(request).await;
     }
@@ -217,8 +224,16 @@ fn voice_studio_path(path: &str) -> bool {
         || path.starts_with("/api/v1/public/voice-studio/")
 }
 
+fn phone_control_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/phone-control" | "/phone-control.js" | "/phone-control.css" | "/phone-stream.js"
+    )
+}
+
 fn public_path(method: &str, path: &str) -> bool {
     method == "OPTIONS"
+        || (method == "GET" && phone_control_path(path))
         || path == "/login"
         || path == "/api/v1/auth/login"
         || path == "/voice-studio"
