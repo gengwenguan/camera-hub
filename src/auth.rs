@@ -120,7 +120,7 @@ impl WebAuth {
             & constant_time_eq(password.as_bytes(), self.password.as_bytes())
     }
 
-    fn authorized(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn authorized(&self, headers: &HeaderMap) -> bool {
         headers
             .get(COOKIE)
             .and_then(|value| value.to_str().ok())

@@ -1,0 +1,190 @@
+openapi: 3.0.3
+info:
+  title: Camera Hub 手机远控房间
+  version: "1"
+servers:
+  - url: /api/v1/remote-control
+    description: 配置了 remote-control 的 Hub 的 HTTPS 入口
+security:
+  - roomController: []
+paths:
+  /rooms:
+    get:
+      operationId: listRooms
+      security: [{hubAdmin: []}]
+      responses:
+        '200':
+          description: 已登记房间，不含令牌
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rooms:
+                    type: array
+                    items: {$ref: '#/components/schemas/RoomStatus'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      operationId: createRoom
+      security: [{hubAdmin: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RoomIdentity'}
+      responses:
+        '201':
+          description: 分别交给设备和控制端的令牌，只返回一次
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/RoomIdentity'}
+                  - type: object
+                    required: [deviceToken, controllerToken]
+                    properties:
+                      deviceToken: {type: string}
+                      controllerToken: {type: string}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}:
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    delete:
+      operationId: deleteRoom
+      security: [{hubAdmin: []}]
+      responses:
+        '204': {description: 房间删除，现有连接和令牌失效}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/status:
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: getRoomStatus
+      responses:
+        '200':
+          description: 当前连接的就绪状态和已声明能力
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RoomStatus'}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/screen/latest.jpg:
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: captureRoomScreen
+      description: 按需抓图。等待上限 5 秒，JPEG 上限 2 MiB，每房间同时一张。
+      responses:
+        '200':
+          description: 当前设备连接返回的 JPEG 和对应的帧引用
+          headers:
+            X-Frame-Id: {schema: {type: string}, description: 手机帧编号}
+            X-Screen-Epoch: {schema: {type: string}, description: 屏幕状态代次}
+            X-Frame-Metadata:
+              schema: {type: string}
+              description: 包含 instanceId、frameId、screenEpoch 三个字符串的 JSON
+          content:
+            image/jpeg: {schema: {type: string, format: binary}}
+        '409': {description: 等待期间设备断开或连接被替换}
+        '429': {description: 该设备已有截图请求正在处理}
+        '501': {description: 当前在线设备未声明截图能力}
+        '502': {description: 截图引用、长度或 JPEG 对象无效}
+        '503': {description: 设备离线或当前不可截图}
+        '504': {description: 本次截图超时，控制连接继续可用}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/screen/video:
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: streamRoomVideo
+      description: 按需订阅 H.264 屏幕轨，每个可靠 GOP 从 IDR 开始。取消请求释放订阅。
+      responses:
+        '200': {$ref: '#/components/responses/MediaStream'}
+        '409': {description: 等待首包时连接已变更}
+        '429': {description: 该连接的视频观看请求已达上限}
+        '501': {description: 设备未声明兼容的视频轨}
+        '503': {description: 设备离线或轨道不可用}
+        '504': {description: 4 秒内无有效首帧}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/screen/audio:
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: streamRoomAudio
+      description: 独立订阅手机播放声音，48 kHz 双声道 Opus。取消请求释放音频订阅。
+      responses:
+        '200': {$ref: '#/components/responses/MediaStream'}
+        '409': {description: 等待首包时连接已变更}
+        '429': {description: 该连接的音频观看请求已达上限}
+        '501': {description: 设备未声明兼容的音轨}
+        '503': {description: 设备离线或轨道不可用}
+        '504': {description: 4 秒内无有效首包}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/actions/tap:
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: tapRoomScreen
+      description: 使用实际看到的画面引用；设备执行并校验坐标。动作超时或结果未知时不要自动重放。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId, instanceId, point]
+              oneOf:
+                - required: [frameId]
+                - required: [screenEpoch]
+              properties:
+                requestId: {type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+                instanceId: {type: string}
+                frameId: {type: string}
+                screenEpoch: {type: string}
+                point:
+                  type: object
+                  required: [x, y]
+                  properties:
+                    x: {type: number, minimum: 0, maximum: 1}
+                    y: {type: number, minimum: 0, maximum: 1}
+      responses:
+        '200':
+          description: 设备执行结果
+          content:
+            application/json: {schema: {type: object}}
+        default: {$ref: '#/components/responses/Problem'}
+components:
+  securitySchemes:
+    hubAdmin: {type: apiKey, in: cookie, name: camera_hub_session}
+    roomController: {type: http, scheme: bearer}
+  parameters:
+    RoomId:
+      name: roomId
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+  responses:
+    MediaStream:
+      description: 持续二进制响应。每条记录为 4 字节大端 N 加 N 字节原包；原包为 4 字节大端 JSON 长度、JSON 元数据及 H.264 AU 或 Opus 包。连接替换或撤销时结束。
+      content:
+        application/octet-stream: {schema: {type: string, format: binary}}
+    Problem:
+      description: 错误码来自 Hub 或设备，房间接口仅接受 HTTPS
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              code: {type: string}
+  schemas:
+    Id: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+    RoomIdentity:
+      type: object
+      required: [roomId, deviceId]
+      properties:
+        roomId: {$ref: '#/components/schemas/Id'}
+        deviceId: {$ref: '#/components/schemas/Id'}
+    RoomStatus:
+      allOf:
+        - {$ref: '#/components/schemas/RoomIdentity'}
+        - type: object
+          required: [connected, snapshotSupported, videoSupported, audioSupported]
+          properties:
+            connected: {type: boolean}
+            snapshotSupported: {type: boolean, description: 设备是否在本次连接声明截图协议}
+            videoSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 H.264 可靠轨}
+            audioSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 Opus 可靠轨}
+            instanceId: {type: string, description: 仅在设备就绪时返回}

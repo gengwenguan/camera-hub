@@ -181,7 +181,7 @@ adb -s "$ADB_SERIAL" shell getprop ro.product.model
 | Gradle Wrapper | `8.11.1` |
 | Android Gradle Plugin | `8.9.2` |
 | Kotlin | `2.1.20` |
-| Rust | 原生构建脚本固定使用 `1.94.1` |
+| Rust | 原生构建脚本固定使用 `1.95.0`（APK 0.5.34 起含 draft-22 远控入口） |
 | Rust Android target | `aarch64-linux-android` |
 | Python | 原生构建脚本要求 3.12+ |
 | 原生构建工具 | CMake、Ninja、make、pkg-config、curl |
@@ -201,8 +201,8 @@ sdkmanager "platform-tools" "platforms;android-35" \
   "build-tools;35.0.0" "ndk;28.2.13676358"
 sdkmanager --licenses
 
-rustup toolchain install 1.94.1
-rustup target add aarch64-linux-android --toolchain 1.94.1
+rustup toolchain install 1.95.0
+rustup target add aarch64-linux-android --toolchain 1.95.0
 ```
 
 以上以 Apple Silicon Mac 和已安装 Android SDK Command-line Tools 为前提；Intel Mac 的 Homebrew/JDK 路径需使用实际安装位置。首次构建还需要访问 Gradle、Android Maven 仓库、Cargo 和原生依赖下载源。
@@ -662,7 +662,7 @@ android/app/src/main/java/site/gwghome/camerahub/EngineConfig.kt
 android/app/src/main/java/site/gwghome/camerahub/HardwareBridge.kt
 
 参考工程使用 JDK 17、SDK 35、NDK 28.2.13676358、
-Rust 1.94.1、Python 3.12+，完整原生库要求 minSdk 27。
+Rust 1.95.0、Python 3.12+，完整原生库要求 minSdk 27。
 App 通过前台服务启动 nativeLibraryDir 中的 Rust ELF 可执行程序，
 程序命名为 lib<name>_exec.so 以纳入 APK 打包。
 业务数据放在新 App 自己的 Context.filesDir 内。

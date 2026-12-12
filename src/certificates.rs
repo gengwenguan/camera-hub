@@ -240,6 +240,19 @@ impl CertificateService {
             .map(|(config, _)| config.clone())
     }
 
+    #[cfg(feature = "remote-control")]
+    pub(crate) fn resolve_tls_key(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let tls = self.tls.try_read().ok()?;
+        let (config, expiry) = tls.as_ref()?;
+        if *expiry <= epoch_seconds() {
+            return None;
+        }
+        config.get_inner().cert_resolver.resolve(hello)
+    }
+
     pub fn overview(&self) -> Value {
         json!({
             "config": self.config.lock().unwrap().clone(),

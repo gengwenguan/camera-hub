@@ -1047,7 +1047,7 @@ fn default_records() -> Vec<DdnsRecordConfig> {
 }
 
 fn config_fingerprint(config: &DdnsConfig) -> Result<String> {
-    let value = json!({
+    let mut value = json!({
         "version": config.version,
         "revision": config.revision,
         "domain": config.domain,
@@ -1057,6 +1057,8 @@ fn config_fingerprint(config: &DdnsConfig) -> Result<String> {
         "records": config.records,
         "pending_deletions": config.pending_deletions,
     });
+    // Keep the persisted hash stable when a dependency enables JSON preserve_order.
+    value.sort_all_objects();
     Ok(sha256_hex(&serde_json::to_vec(&value)?))
 }
 
@@ -1259,14 +1261,7 @@ fe80000000000000528f4cfffeefdd90 1a 40 20 80 wlan0
 
     #[test]
     fn tc3_signature_matches_independent_vector() {
-        let payload = serde_json::to_string(&json!({
-            "Domain": "gwghome.site",
-            "RecordType": "AAAA",
-            "RecordLine": "默认",
-            "Limit": 3000,
-            "ErrorOnEmpty": "no",
-        }))
-        .unwrap();
+        let payload = r#"{"Domain":"gwghome.site","ErrorOnEmpty":"no","Limit":3000,"RecordLine":"默认","RecordType":"AAAA"}"#;
         assert_eq!(
             sha256_hex(payload.as_bytes()),
             "88e64d5b7aa88032aa93cea2b292382c37917798d98578352774122da5afb3f4"
@@ -1276,7 +1271,7 @@ fe80000000000000528f4cfffeefdd90 1a 40 20 80 wlan0
             "test-secret",
             "DescribeRecordList",
             1_786_924_800,
-            &payload,
+            payload,
         )
         .unwrap();
         assert!(auth.ends_with(

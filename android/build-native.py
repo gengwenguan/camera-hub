@@ -117,8 +117,8 @@ env = dict(os.environ,
            AR_aarch64_linux_android=str(TOOLS / "llvm-ar"),
            SHERPA_ONNX_LIB_DIR=str(libs),
            CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384")
-run(["cargo", "+1.94.1", "build", "--locked", "--release", "--target", "aarch64-linux-android",
-     "--features", "voice-workers,android-app"], cwd=ROOT, env=env)
+run(["cargo", "+1.95.0", "build", "--locked", "--release", "--target", "aarch64-linux-android",
+     "--features", "voice-workers,android-app,remote-control"], cwd=ROOT, env=env)
 OUT.mkdir(parents=True, exist_ok=True)
 shutil.copy2(CACHE / "cargo/aarch64-linux-android/release/camera-hub", OUT / "libcamera_hub_exec.so")
 shutil.copy2(ffbuild / "ffmpeg", OUT / "libffmpeg_exec.so")

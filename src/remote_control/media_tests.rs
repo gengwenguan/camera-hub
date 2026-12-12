@@ -1,0 +1,422 @@
+use super::*;
+use base64::Engine;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use moq_net_v22::Timescale;
+
+// A 32x32 Constrained Baseline Annex B GOP and a 48 kHz stereo Opus packet,
+// encoded with FFmpeg. These are encoded bytes, not a simulated transport.
+const IDR: &str =
+    "AAAAAWdCwArZCWwEQAAAAwBAAAAFI8SJkgAAAAFoy4PLIAAAAAFliIQEvEYoAAnhxwABEyjgACevJ114";
+const DELTA1: &str = "AAAAAUGaOAr5YA==";
+const DELTA2: &str = "AAAAAUGaVALeWA==";
+const OPUS: &str = "fIf8tLVje4P1sAApqjAi3UJ2LY/myfY1BvC6MSf4F4wf/JBPv4Bwp0cJY0npPpExO5eoKZHO1hDdlO3CovCOJsGZiKsRnkznjtN4k9DzRnK0Zg7Q";
+
+fn packet(instance: &str, pts: u64, sample: &str) -> Bytes {
+    let mut meta = if sample == OPUS {
+        json!({"type":"audio","codec":"opus","channels":2,"sampleRate":48000})
+    } else {
+        json!({"type":"frame","codec":"avc1.42c00a","keyFrame":sample == IDR,"screenEpoch":"7",
+               "width":32,"height":32,"sourceWidth":32,"sourceHeight":32})
+    };
+    meta["instanceId"] = instance.into();
+    meta["generation"] = "1".into();
+    meta["timestampUs"] = pts.to_string().into();
+    meta["version"] = 1.into();
+    let json = serde_json::to_vec(&meta).unwrap();
+    let mut bytes = BytesMut::new();
+    bytes.put_u32(json.len() as u32);
+    bytes.extend_from_slice(&json);
+    bytes.extend_from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(sample)
+            .unwrap(),
+    );
+    bytes.freeze()
+}
+
+fn frame(pts: u64, packet: &Bytes) -> frame::Frame {
+    frame::Frame::new(Timestamp::from_micros(pts).unwrap(), packet.clone())
+}
+
+fn media_request(hub: &Hub, room: &str, token: &str, kind: &str) -> reqwest::RequestBuilder {
+    hub.client
+        .get(format!("{}{ROOMS}/{room}/screen/{kind}", hub.https))
+        .bearer_auth(token)
+}
+
+async fn publishing(
+    hub: &Hub,
+    room: &str,
+    control: &str,
+    tokens: &Credentials,
+) -> (Phone, track::Producer, track::Producer) {
+    let mut phone = Phone::with_tracks(hub, room, control, &tokens.device_token, false, vec![
+        json!({"name":"video","packaging":"ai-control.screen.v1","role":"video","isLive":true}),
+        json!({"name":"audio","packaging":"ai-control.audio.v1","role":"audio","codec":"opus","isLive":true}),
+    ]).await;
+    let info = track::Info::default()
+        .with_timescale(Timescale::MICRO)
+        .with_max_age(Duration::from_millis(500));
+    let video = phone
+        ._route
+        .broadcast()
+        .create_track("video", info.clone())
+        .unwrap();
+    let audio = phone
+        ._route
+        .broadcast()
+        .create_track("audio", info)
+        .unwrap();
+    phone.ready("phone");
+    hub.wait_for(room, &tokens.controller_token, Some("phone"))
+        .await;
+    (phone, video, audio)
+}
+
+async fn demand(track: &track::Producer, target: bool) {
+    let mut demand = track.demand();
+    tokio::time::timeout(WAIT, async {
+        while demand.wanted() != target {
+            demand.wanted_changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("phone observes subscriber demand change");
+}
+
+struct Reader {
+    response: Response,
+    bytes: BytesMut,
+}
+
+impl Reader {
+    async fn from(task: JoinHandle<Result<Response, reqwest::Error>>) -> Self {
+        let response = tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        Self {
+            response,
+            bytes: BytesMut::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Bytes {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if self.bytes.len() >= 4 {
+                    let len = u32::from_be_bytes(self.bytes[..4].try_into().unwrap()) as usize;
+                    assert!(len <= 256 * 1024);
+                    if self.bytes.len() >= 4 + len {
+                        self.bytes.advance(4);
+                        return self.bytes.split_to(len).freeze();
+                    }
+                }
+                self.bytes
+                    .extend_from_slice(&self.response.chunk().await.unwrap().expect("media ended"));
+            }
+        })
+        .await
+        .expect("next live packet")
+    }
+
+    async fn eof(&mut self) {
+        assert!(self.bytes.is_empty());
+        assert!(
+            tokio::time::timeout(WAIT, self.response.chunk())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn reliable_video_and_audio_relay_on_demand_while_control_stays_live() {
+    let hub = Hub::start().await;
+    let a = hub.create("a").await;
+    let b = hub.create("b").await;
+    let (mut phone, video, mut audio) = publishing(&hub, "a", "ctrl-a", &a).await;
+    let mut commands = phone.commands().await;
+    let token = &a.controller_token;
+    let status: Value = hub.status("a", token).await.json().await.unwrap();
+    assert_eq!(
+        (
+            status["videoSupported"].as_bool(),
+            status["audioSupported"].as_bool()
+        ),
+        (Some(true), Some(true))
+    );
+    assert_eq!(
+        media_request(&hub, "a", &b.controller_token, "video")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        media_request(&hub, "a", &a.device_token, "audio")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        hub.client
+            .get(format!("{}{ROOMS}/a/screen/video", hub.http))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        hub.client
+            .head(format!("{}{ROOMS}/a/screen/video", hub.https))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(!video.demand().wanted() && !audio.demand().wanted());
+
+    let stream = tokio::spawn(media_request(&hub, "a", token, "video").send());
+    demand(&video, true).await;
+    assert!(!audio.demand().wanted());
+    let key = packet("phone", 1_000_000, IDR);
+    let mut gop = video.append_group(frame(1_000_000, &key)).unwrap();
+    // Open GOP: the first HTTPS packet must not wait for the group FIN.
+    let mut v = Reader::from(stream).await;
+    assert_eq!(v.next().await, key);
+    let ack = next_command(&mut commands).await;
+    assert_eq!(
+        ack,
+        json!({"type":"videoConsumed","seq":1,"timestampUs":"1000000","instanceId":"phone","controlSessionId":"ctrl-a"})
+    );
+    let stream = tokio::spawn(media_request(&hub, "a", token, "audio").send());
+    demand(&audio, true).await;
+    let opus = packet("phone", 1_030_000, OPUS);
+    audio.write_frame(frame(1_030_000, &opus)).unwrap();
+    let mut sound = Reader::from(stream).await;
+    assert_eq!(sound.next().await, opus);
+    let tap = tokio::spawn(hub.tap("a", token, &tap_body("watching", "phone")).send());
+    let action = next_command(&mut commands).await;
+    assert_eq!(action["requestId"], "watching");
+    assert_eq!(action["seq"], 2);
+    send(
+        &mut phone.results,
+        1,
+        &json!({"type":"result","requestId":"watching","instanceId":"phone","httpStatus":200,"body":{"ok":true}}),
+    );
+    assert_eq!(tap.await.unwrap().unwrap().status(), StatusCode::OK);
+    for (pts, sample) in [(1_100_000, DELTA1), (1_200_000, DELTA2)] {
+        let delta = packet("phone", pts, sample);
+        gop.write_frame(frame(pts, &delta)).unwrap();
+        assert_eq!(v.next().await, delta);
+        assert_eq!(
+            next_command(&mut commands).await["timestampUs"],
+            pts.to_string()
+        );
+    }
+    drop(sound);
+    demand(&audio, false).await;
+    assert!(video.demand().wanted());
+    gop.finish().unwrap();
+    drop(v);
+    demand(&video, false).await;
+    hub.wait_for("a", token, Some("phone")).await;
+}
+
+#[tokio::test]
+async fn room_media_isolated_across_rooms_replacement_and_revocation() {
+    let hub = Hub::start().await;
+    let a = hub.create("a").await;
+    let b = hub.create("b").await;
+    let (_first, av, _) = publishing(&hub, "a", "old", &a).await;
+    let (_other, bv, _) = publishing(&hub, "b", "old", &b).await;
+    let ar = tokio::spawn(media_request(&hub, "a", &a.controller_token, "video").send());
+    let br = tokio::spawn(media_request(&hub, "b", &b.controller_token, "video").send());
+    demand(&av, true).await;
+    demand(&bv, true).await;
+    let first = packet("phone", 5, IDR);
+    let other = packet("phone", 9, IDR);
+    let _ag = av.append_group(frame(5, &first)).unwrap();
+    let mut bg = bv.append_group(frame(9, &other)).unwrap();
+    let mut ra = Reader::from(ar).await;
+    let mut rb = Reader::from(br).await;
+    assert_eq!(ra.next().await, first);
+    assert_eq!(rb.next().await, other);
+    // Same instance ID, but a fresh connection without media.
+    let mut replaced = Phone::connect(&hub, "a", "new", &a.device_token).await;
+    replaced.ready("phone");
+    ra.eof().await;
+    assert_eq!(
+        media_request(&hub, "a", &a.controller_token, "video")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+    let delta = packet("phone", 100_009, DELTA1);
+    bg.write_frame(frame(100_009, &delta)).unwrap();
+    assert_eq!(rb.next().await, delta);
+    hub.delete("b").await;
+    rb.eof().await;
+    assert_eq!(
+        media_request(&hub, "b", &b.controller_token, "video")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn invalid_or_silent_track_does_not_break_the_other_capabilities() {
+    let hub = Hub::start().await;
+    let room = hub.create("test").await;
+    let token = &room.controller_token;
+    let (_phone, video, mut audio) = publishing(&hub, "test", "ctl", &room).await;
+    let opening = tokio::spawn(media_request(&hub, "test", token, "video").send());
+    let listening = tokio::spawn(media_request(&hub, "test", token, "audio").send());
+    demand(&video, true).await;
+    demand(&audio, true).await;
+    let opus = packet("another-instance", 250, OPUS);
+    audio.write_frame(frame(250, &opus)).unwrap();
+    let unavailable = listening.await.unwrap().unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap(),
+        json!({"code":"media_unavailable"})
+    );
+    assert!(video.demand().wanted());
+    let timeout = opening.await.unwrap().unwrap();
+    assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        timeout.json::<Value>().await.unwrap(),
+        json!({"code":"media_start_timeout"})
+    );
+    demand(&video, false).await;
+    demand(&audio, false).await;
+    hub.wait_for("test", token, Some("phone")).await;
+}
+
+#[tokio::test]
+async fn broken_video_group_resumes_with_a_new_idr_not_a_delta() {
+    let hub = Hub::start().await;
+    let tokens = hub.create("pair").await;
+    let (phone, video, _) = publishing(&hub, "pair", "ctl", &tokens).await;
+    let mut commands = phone.commands().await;
+    let opening =
+        tokio::spawn(media_request(&hub, "pair", &tokens.controller_token, "video").send());
+    demand(&video, true).await;
+    let mut broken = video
+        .append_group(frame(100, &packet("phone", 100, DELTA1)))
+        .unwrap();
+    assert_eq!(next_command(&mut commands).await["timestampUs"], "100");
+    assert!(
+        !opening.is_finished(),
+        "a delta cannot start a video response"
+    );
+    broken
+        .write_frame(frame(101, &packet("phone", 101, DELTA2)))
+        .unwrap();
+    broken.finish().unwrap();
+    let key = packet("phone", 110, IDR);
+    let _gop = video.append_group(frame(110, &key)).unwrap();
+    let mut viewer = Reader::from(opening).await;
+    assert_eq!(viewer.next().await, key);
+}
+
+#[tokio::test]
+async fn multiple_viewers_release_only_their_own_subscription_and_share_progress() {
+    let hub = Hub::start().await;
+    let tokens = hub.create("pair").await;
+    let (phone, video, audio) = publishing(&hub, "pair", "ctl", &tokens).await;
+    let mut commands = phone.commands().await;
+    let mut starts = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        starts.spawn(media_request(&hub, "pair", &tokens.controller_token, "video").send());
+    }
+    demand(&video, true).await;
+    let mut subscribers = Vec::new();
+    let mut pts = 2000;
+    let mut tick = tokio::time::interval(Duration::from_millis(40));
+    tokio::time::timeout(WAIT,async {
+        while !starts.is_empty() {
+            tokio::select! {
+                _ = tick.tick() => {
+                    pts += 40_000;
+                    video.append_group(frame(pts,&packet("phone",pts,IDR))).unwrap().finish().unwrap();
+                }
+                ready = starts.join_next() => {
+                    let response = ready.unwrap().unwrap().unwrap();
+                    assert_eq!(response.status(),StatusCode::OK);
+                    subscribers.push(response);
+                }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(
+        media_request(&hub, "pair", &tokens.controller_token, "video")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(!audio.demand().wanted());
+    let mut remaining = Reader {
+        response: subscribers.pop().unwrap(),
+        bytes: BytesMut::new(),
+    };
+    drop(subscribers);
+    assert!(video.demand().wanted());
+    assert!(!remaining.next().await.is_empty());
+
+    // The phone normally stops after 16 unconfirmed frames. Drive more than
+    // one complete credit window on the same room and verify cumulative ACKs.
+    for _ in 0..20 {
+        pts += 40_000;
+        let key = packet("phone", pts, IDR);
+        video
+            .append_group(frame(pts, &key))
+            .unwrap()
+            .finish()
+            .unwrap();
+        tokio::time::timeout(WAIT, async { while remaining.next().await != key {} })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let msg = next_command(&mut commands).await;
+                if msg["type"] == "videoConsumed" {
+                    let acknowledged: u64 = msg["timestampUs"].as_str().unwrap().parse().unwrap();
+                    assert!(acknowledged <= pts);
+                    if acknowledged == pts {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    drop(remaining);
+    demand(&video, false).await;
+}

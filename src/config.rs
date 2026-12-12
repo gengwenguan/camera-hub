@@ -2,6 +2,8 @@ use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+pub const DEFAULT_WEB_PASSWORD: &str = "12345";
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     version,
@@ -14,7 +16,7 @@ pub struct Config {
     #[arg(long, env = "CAMERA_HUB_WEB_USERNAME", default_value = "admin")]
     pub web_username: String,
 
-    #[arg(long, env = "CAMERA_HUB_WEB_PASSWORD", default_value = "12345")]
+    #[arg(long, env = "CAMERA_HUB_WEB_PASSWORD", default_value = DEFAULT_WEB_PASSWORD)]
     pub web_password: String,
 
     #[arg(
@@ -39,6 +41,18 @@ pub struct Config {
 
     #[arg(long, env = "CAMERA_HUB_MOQ_BIND", default_value = "[::]:443")]
     pub moq_bind: SocketAddr,
+
+    /// Optional UDP listener for outbound phone connections using MoQT draft 22.
+    #[arg(long, env = "CAMERA_HUB_REMOTE_CONTROL_BIND")]
+    pub remote_control_bind: Option<SocketAddr>,
+
+    #[cfg(feature = "remote-control")]
+    #[arg(
+        long,
+        env = "CAMERA_HUB_REMOTE_CONTROL_FILE",
+        default_value = "camera-hub-state/remote-control.json"
+    )]
+    pub remote_control_file: PathBuf,
 
     #[arg(
         long,

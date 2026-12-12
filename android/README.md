@@ -3,6 +3,15 @@
 Android App 内置 ARM64 Rust 服务，可独立部署，不需要 Termux、LinuxDeploy、SSH 或 Root。
 App 只管理当前手机上的 camera-hub 节点。
 
+## 0.5.34 手机远控房间
+
+内置 RemoteControlService，UDP 4443 接收手机主动发起的 MoQT draft-22 连接，
+复用 Hub 证书。房间管理、截图、点击及 H.264/Opus 流式接口走现有 HTTPS 8443，
+分别校验管理员会话和房间令牌；建房与接入见 [手机远控房间](../docs/remote-control.md)。
+手机 APK 的主动拨号适配另行接入。
+
+原生构建使用 Rust 1.95.0，并启用 `remote-control` feature。
+
 ## 0.5.29 HTTP 代理 GET 示例
 
 调用示例改为代理 GET 访问 `http://192.168.1.28/api/click?sv=0&act=1`。
@@ -138,6 +147,7 @@ App 不再嵌入 WebView，也不管理浏览器的 Cookie、上传下载和媒�
 
 - HTTP：`8080`
 - HTTPS / MoQ：`8443`
+- 手机远控设备入口（MoQT draft-22 / UDP）：`4443`
 - TTS 内部服务：`49081`
 - 红外内部服务：`49182`
 

@@ -23,6 +23,8 @@ mod mux;
 mod platform;
 mod qq;
 mod record_file;
+#[cfg(feature = "remote-control")]
+mod remote_control;
 mod settings;
 mod setup;
 mod state;
@@ -390,11 +392,27 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         )
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(auth::require_auth))
-        .layer(Extension(web_auth))
+        .layer(Extension(web_auth.clone()))
         .merge(device_app)
         .with_state(state.clone());
 
     let certificate_task = certificates.spawn();
+    #[cfg(not(feature = "remote-control"))]
+    if config.remote_control_bind.is_some() {
+        tracing::warn!("remote control needs a Hub build with --features remote-control");
+    }
+    #[cfg(feature = "remote-control")]
+    let (app, remote_control_task) = if let Some(bind) = config.remote_control_bind {
+        match remote_control::start(&config, bind, certificates.clone(), web_auth).await {
+            Ok((routes, task)) => (app.merge(routes), Some(task)),
+            Err(error) => {
+                error!(%error, %bind, "remote control unavailable");
+                (app, None)
+            }
+        }
+    } else {
+        (app, None)
+    };
     let bind = config.tls_bind;
     let tls_app = app.clone().layer(Extension(auth::TransportSecurity {
         secure: true,
@@ -439,6 +457,10 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
     state.components.shutdown().await;
     certificate_task.abort();
     tls_task.abort();
+    #[cfg(feature = "remote-control")]
+    if let Some(task) = remote_control_task {
+        task.abort();
+    }
     serve_result.context("serve camera-hub")?;
     Ok(())
 }

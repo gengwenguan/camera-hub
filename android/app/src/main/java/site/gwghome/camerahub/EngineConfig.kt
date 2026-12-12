@@ -77,6 +77,7 @@ class EngineConfig(private val context: Context) {
                 "CAMERA_HUB_BIND" to "[::]:$port",
                 "CAMERA_HUB_TLS_BIND" to "[::]:8443",
                 "CAMERA_HUB_MOQ_BIND" to "[::]:8443",
+                "CAMERA_HUB_REMOTE_CONTROL_BIND" to "[::]:4443",
                 "CAMERA_HUB_COMPONENT_MANAGER_ENABLED" to "true",
                 "CAMERA_HUB_LOG_DIR" to log.parentFile!!.path,
                 "CAMERA_HUB_IR_BIND" to "127.0.0.1:49182",

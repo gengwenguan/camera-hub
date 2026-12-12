@@ -21,6 +21,8 @@ Android APK 可独立运行本机服务，只保留密码、服务与权限设�
   `/voice-studio` 临时自助合成页面。
 - MoQ 使用同进程 MoqService，以 MSF Draft-01 Catalog 和 LOC Draft-04 逐帧发布
   H264/AAC；浏览器通过 UDP/443 WebTransport + WebCodecs 播放，不增加独立 relay。
+- [手机远控房间](docs/remote-control.md)：可选的 MoQT draft-22 设备入口。控制端通过 HTTPS
+  获取 JPEG 并按帧点击，也可分别订阅 H.264 实时画面和 Opus 播放声音。设备端使用同一条 QUIC 连接。
 - 裸公网 IPv6 使用 Let’s Encrypt shortlived IP 证书直接获得浏览器信任并自动续期。
 - 核心默认监听标准端口 80/443；Termux 等无 Root 适配器覆盖为 8080/8443。
 - [电视控制守护](docs/tv-control.md)：检测局域网电视并通过 ADB 自动恢复 ShellAgent，

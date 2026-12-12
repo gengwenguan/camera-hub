@@ -28,6 +28,7 @@
 - [集成测试入口](../tests/integration/README.md)
 - [语音控制模型与硬件可行性](voice-control-feasibility.md)
 - [MoQ 协议](moq.md)
+- [手机远控房间与 MoQT draft-22 接入](remote-control.md)
 - [历史语音 NLU 方案](archive/voice-nlu-previous.md)
 - [旧 Android 原生界面截图](archive/android-screenshots/mi6-0.5.1/)
 
