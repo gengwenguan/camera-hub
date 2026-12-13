@@ -1,7 +1,10 @@
+mod clock;
+mod guide;
 mod media;
 mod moq;
 mod network;
 mod snapshot;
+mod viewer;
 
 use crate::auth::{TransportSecurity, WebAuth, constant_time_eq};
 use crate::certificates::CertificateService;
@@ -31,6 +34,8 @@ const MAX_MESSAGE: usize = 16 * 1024;
 const MAX_ACTION_BODY: usize = 8 * 1024;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const TAP_PATH: &str = "/api/v1/actions/tap";
+const SWIPE_PATH: &str = "/api/v1/actions/swipe";
+const GLOBAL_PATH: &str = "/api/v1/actions/global";
 type TokenHash = [u8; 32];
 
 pub async fn start(
@@ -62,6 +67,8 @@ struct RemoteControlService {
     path: PathBuf,
     registry: Mutex<Registry>,
     device_port: u16,
+    contract: guide::Contract,
+    viewers: viewer::Tickets,
 }
 
 struct RoomManagement {
@@ -94,15 +101,19 @@ struct Admission {
 
 struct Link {
     instance: String,
+    actions: ActionCapabilities,
     close: watch::Sender<bool>,
     slot: Arc<Semaphore>,
     calls: mpsc::Sender<Call>,
+    clock: Option<clock::Probes>,
     snapshots: Option<snapshot::Snapshots>,
     media: media::Media,
+    viewer_slots: Arc<Semaphore>,
 }
 
 struct Call {
     request_id: String,
+    path: &'static str,
     body: Value,
     deadline: Instant,
     reply: oneshot::Sender<Result<DeviceReply, ApiError>>,
@@ -112,6 +123,35 @@ struct Call {
 struct DeviceReply {
     status: StatusCode,
     body: Value,
+}
+
+#[derive(Clone)]
+struct ActionCapabilities {
+    tap: bool,
+    swipe: bool,
+    global: bool,
+}
+
+impl ActionCapabilities {
+    fn from_catalog(actions: Option<&[String]>) -> Self {
+        // Pre-capability devices only accept tap. Never send them a newer command.
+        let supports =
+            |name: &str| actions.map_or(name == "tap", |actions| actions.iter().any(|a| a == name));
+        Self {
+            tap: supports("tap"),
+            swipe: supports("swipe"),
+            global: supports("global"),
+        }
+    }
+
+    fn supports(&self, path: &str) -> bool {
+        match path {
+            TAP_PATH => self.tap,
+            SWIPE_PATH => self.swipe,
+            GLOBAL_PATH => self.global,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -127,19 +167,36 @@ struct RoomStatus<'a> {
     room_id: &'a str,
     device_id: &'a str,
     connected: bool,
+    tap_supported: bool,
+    swipe_supported: bool,
+    global_actions_supported: bool,
+    video_clock_supported: bool,
+    media_moq_supported: bool,
     snapshot_supported: bool,
     video_supported: bool,
     audio_supported: bool,
+    api_base: String,
+    guide_url: String,
+    openapi_url: String,
+    authentication_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     instance_id: Option<&'a str>,
 }
 
 impl Room {
     fn status<'a>(&'a self, room_id: &'a str) -> RoomStatus<'a> {
+        let api_base = format!("/api/v1/remote-control/rooms/{room_id}");
         RoomStatus {
             room_id,
             device_id: &self.device_id,
             connected: self.link.is_some(),
+            tap_supported: self.link.as_ref().is_some_and(|link| link.actions.tap),
+            swipe_supported: self.link.as_ref().is_some_and(|link| link.actions.swipe),
+            global_actions_supported: self.link.as_ref().is_some_and(|link| link.actions.global),
+            video_clock_supported: self.link.as_ref().is_some_and(|link| link.clock.is_some()),
+            media_moq_supported: self.link.as_ref().is_some_and(|link| {
+                link.media.has(media::Kind::Video) || link.media.has(media::Kind::Audio)
+            }),
             snapshot_supported: self
                 .link
                 .as_ref()
@@ -152,6 +209,10 @@ impl Room {
                 .link
                 .as_ref()
                 .is_some_and(|link| link.media.has(media::Kind::Audio)),
+            guide_url: format!("{api_base}/guide"),
+            openapi_url: format!("{api_base}/openapi.yaml"),
+            api_base,
+            authentication_required: true,
             instance_id: self.link.as_ref().map(|link| link.instance.as_str()),
         }
     }
@@ -174,6 +235,8 @@ impl RemoteControlService {
         Ok(Self {
             path,
             device_port: 0,
+            viewers: viewer::Tickets::default(),
+            contract: guide::Contract::load()?,
             registry: Mutex::new(Registry {
                 rooms,
                 next_generation: 0,
@@ -198,10 +261,38 @@ impl RemoteControlService {
         Router::new()
             .route("/api/v1/remote-control/rooms/{room}/status", get(status))
             .route(
+                "/api/v1/remote-control/rooms/{room}/media/ticket",
+                post(viewer::issue),
+            )
+            .route(
+                "/api/v1/remote-control/rooms/{room}/clock",
+                post(clock::probe),
+            )
+            .route(
+                "/api/v1/remote-control/rooms/{room}/guide",
+                get(guide::markdown),
+            )
+            .route(
+                "/api/v1/remote-control/rooms/{room}/openapi.yaml",
+                get(guide::yaml),
+            )
+            .route(
+                "/api/v1/remote-control/rooms/{room}/openapi.json",
+                get(guide::json),
+            )
+            .route(
                 "/api/v1/remote-control/rooms/{room}/screen/latest.jpg",
                 get(snapshot::latest),
             )
             .route("/api/v1/remote-control/rooms/{room}/actions/tap", post(tap))
+            .route(
+                "/api/v1/remote-control/rooms/{room}/actions/swipe",
+                post(swipe),
+            )
+            .route(
+                "/api/v1/remote-control/rooms/{room}/actions/global",
+                post(global),
+            )
             .route(
                 "/api/v1/remote-control/rooms/{room}/screen/video",
                 get(media::video),
@@ -333,6 +424,10 @@ async fn https_only(request: Request, next: Next) -> Response {
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    response.headers_mut().append(
+        header::VARY,
+        header::HeaderValue::from_static("Authorization"),
+    );
     response
 }
 
@@ -453,12 +548,60 @@ async fn tap(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
+    action(service, id, headers, body, TAP_PATH).await
+}
+
+async fn swipe(
+    State(service): State<Arc<RemoteControlService>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    action(service, id, headers, body, SWIPE_PATH).await
+}
+
+async fn global(
+    State(service): State<Arc<RemoteControlService>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    action(service, id, headers, body, GLOBAL_PATH).await
+}
+
+fn action_timeout(path: &str, body: &Value) -> Result<Duration, ApiError> {
+    if path != SWIPE_PATH {
+        return Ok(ACTION_TIMEOUT);
+    }
+    let duration = match body.get("durationMs") {
+        None => 300,
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (50..=5000).contains(n))
+            .ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid_duration"))?,
+    };
+    Ok(ACTION_TIMEOUT + Duration::from_millis(duration))
+}
+
+async fn action(
+    service: Arc<RemoteControlService>,
+    id: String,
+    headers: HeaderMap,
+    body: Value,
+    path: &'static str,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let (reply, response) = oneshot::channel();
-    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let deadline;
     {
         let registry = service.registry.lock().unwrap();
         let room = authorized_room(&registry.rooms, &id, &headers)?;
         let link = room.link.as_ref().ok_or(OFFLINE)?;
+        if !link.actions.supports(path) {
+            return Err(ApiError(
+                StatusCode::NOT_IMPLEMENTED,
+                "action_not_supported",
+            ));
+        }
         let request_id = body
             .get("requestId")
             .and_then(Value::as_str)
@@ -467,11 +610,13 @@ async fn tap(
         if body.get("instanceId").and_then(Value::as_str) != Some(link.instance.as_str()) {
             return Err(ApiError(StatusCode::CONFLICT, "device_instance_changed"));
         }
+        deadline = Instant::now() + action_timeout(path, &body)?;
         let slot = link.slot.clone().try_acquire_owned().map_err(|_| BUSY)?;
         let request_id = request_id.to_owned();
         link.calls
             .try_send(Call {
                 request_id,
+                path,
                 body,
                 deadline,
                 reply,

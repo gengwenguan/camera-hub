@@ -3,7 +3,7 @@ use axum::body::Body;
 use axum::http::Method;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream;
-use moq_net_v22::{StreamError, Timescale, broadcast, group, track};
+use moq_net_v22::{StreamError, Timescale, broadcast, frame, group, track};
 use std::convert::Infallible;
 
 const FIRST_PACKET: Duration = Duration::from_secs(4);
@@ -19,7 +19,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Video => "video",
             Self::Audio => "audio",
@@ -30,6 +30,13 @@ impl Kind {
         match self {
             Self::Video => 256 * 1024,
             Self::Audio => 16 * 1024,
+        }
+    }
+
+    pub(super) fn max_age(self) -> Duration {
+        match self {
+            Self::Video => Duration::from_millis(500),
+            Self::Audio => Duration::from_millis(250),
         }
     }
 }
@@ -96,6 +103,17 @@ impl Media {
         }
     }
 
+    fn permit(&self, kind: Kind) -> Result<OwnedSemaphorePermit, ApiError> {
+        let slots = match kind {
+            Kind::Video => &self.video_slots,
+            Kind::Audio => &self.audio_slots,
+        };
+        slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "media_viewer_limit"))
+    }
+
     // This acknowledges consumption by the Hub, the subscriber on the phone
     // hop. A second HTTP reader can join behind the first one's progress.
     fn consumed(&self, pts: u64) {
@@ -154,23 +172,17 @@ async fn open(
     if method == Method::HEAD {
         return Ok((headers, ()).into_response());
     }
-    let slots = match kind {
-        Kind::Video => &link.media.video_slots,
-        Kind::Audio => &link.media.audio_slots,
-    };
-    let permit = slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "media_viewer_limit"))?;
+    let permit = link.media.permit(kind)?;
     let (tx, mut rx) = mpsc::channel::<Bytes>(2);
     let mut retired = closing.clone();
     tokio::spawn(async move {
         let _permit = permit;
+        let mut last = None;
         tokio::select! {
             biased;
             _ = retired.wait_for(|v| *v) => (),
             _ = tx.closed() => (),
-            result = relay(kind, &link, &tx) => {
+            result = relay(kind, &link, Destination::Http(&tx), &mut last) => {
                 if let Err(error) = result {
                     tracing::debug!(track = kind.name(), %error, "room media subscription ended");
                 }
@@ -200,7 +212,42 @@ async fn open(
     Ok((headers, Body::from_stream(body)).into_response())
 }
 
-async fn relay(kind: Kind, link: &Link, tx: &mpsc::Sender<Bytes>) -> Result<()> {
+enum Destination<'a> {
+    Http(&'a mpsc::Sender<Bytes>),
+    Moq(&'a track::Producer),
+}
+
+pub(super) async fn publish(kind: Kind, link: &Link, downstream: Option<track::Producer>) {
+    let Some(downstream) = downstream else { return };
+    let mut demand = downstream.demand();
+    let mut last = None;
+    while let Ok(wanted) = demand.wanted_changed().await {
+        if !wanted {
+            continue;
+        }
+        let Ok(_permit) = link.media.permit(kind) else {
+            return;
+        };
+        tokio::select! {
+            result = demand.wanted_changed() => {
+                if !matches!(result, Ok(false)) { return; }
+            }
+            result = relay(kind, link, Destination::Moq(&downstream), &mut last) => {
+                if let Err(error) = result {
+                    tracing::debug!(track = kind.name(), %error, "room viewer track ended");
+                }
+                return;
+            }
+        }
+    }
+}
+
+async fn relay(
+    kind: Kind,
+    link: &Link,
+    destination: Destination<'_>,
+    last: &mut Option<u64>,
+) -> Result<()> {
     let track = link.media.device.track(kind.name())?;
     let range = match kind {
         Kind::Video => track::Range::default(),
@@ -218,12 +265,11 @@ async fn relay(kind: Kind, link: &Link, tx: &mpsc::Sender<Bytes>) -> Result<()> 
         reader.info().timescale == Some(Timescale::MICRO),
         "invalid media timescale"
     );
-    let mut last = None;
     let mut next = reader.next_item().await?;
     while let Some(item) = next {
         let lost = match item {
             track::Item::Group(mut group) => {
-                match forward_group(kind, link, &mut group, &mut last, tx).await {
+                match forward_group(kind, link, &mut group, last, &destination).await {
                     Ok(()) => false,
                     Err(error) => match error.downcast_ref::<moq_net_v22::Error>() {
                         Some(moq_net_v22::Error::Stream(StreamError::Old)) => false,
@@ -251,11 +297,12 @@ async fn forward_group(
     link: &Link,
     group: &mut group::Consumer,
     last: &mut Option<u64>,
-    tx: &mpsc::Sender<Bytes>,
+    destination: &Destination<'_>,
 ) -> Result<()> {
     // Each video group starts with an independently decodable frame. Never
     // feed a delta from a partially delivered GOP into the next decode chain.
     let mut expected = 0;
+    let mut downstream: Option<group::Producer> = None;
     while let Some(mut frame) = group.next_frame().await? {
         let index = group.index() - 1;
         ensure!(frame.size <= kind.max_packet(), "media packet too large");
@@ -294,17 +341,31 @@ async fn forward_group(
         if last.is_some_and(|v| pts <= v) {
             break;
         }
-        // HTTP chunks don't preserve object boundaries. Prefix the otherwise
-        // unchanged phone packet with its network-order size.
-        let mut record = BytesMut::with_capacity(4 + packet.len());
-        record.put_u32(packet.len() as u32);
-        record.extend_from_slice(&packet);
-        tokio::time::timeout(SLOW_READER, tx.send(record.freeze())).await??;
+        match destination {
+            Destination::Http(tx) => {
+                // HTTP chunks don't preserve object boundaries.
+                let mut record = BytesMut::with_capacity(4 + packet.len());
+                record.put_u32(packet.len() as u32);
+                record.extend_from_slice(&packet);
+                tokio::time::timeout(SLOW_READER, tx.send(record.freeze())).await??;
+            }
+            Destination::Moq(track) => {
+                let frame = frame::Frame::new(frame.timestamp, packet);
+                if let Some(group) = downstream.as_mut() {
+                    group.write_frame(frame)?;
+                } else {
+                    downstream = Some(track.append_group(frame)?);
+                }
+            }
+        }
         *last = Some(pts);
         expected += 1;
         if kind == Kind::Audio {
             break;
         }
+    }
+    if let Some(group) = downstream {
+        group.finish()?;
     }
     Ok(())
 }

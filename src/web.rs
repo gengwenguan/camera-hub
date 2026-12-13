@@ -16,6 +16,7 @@ const PHONE_CONTROL: &str = include_str!("../web/phone-control.html");
 const PHONE_CONTROL_APP: &str = include_str!("../web/phone-control.js");
 const PHONE_CONTROL_STYLE: &str = include_str!("../web/phone-control.css");
 const PHONE_STREAM: &str = include_str!("../web/phone-stream.js");
+const RELAY_MOQ: &str = include_str!("../web/generated/relay-moq.js");
 
 pub async fn phone_control() -> impl IntoResponse {
     ([(CACHE_CONTROL, "no-store")], Html(PHONE_CONTROL))
@@ -31,6 +32,10 @@ pub async fn phone_control_style() -> Response {
 
 pub async fn phone_stream() -> Response {
     static_response("application/javascript; charset=utf-8", PHONE_STREAM)
+}
+
+pub async fn relay_moq() -> Response {
+    static_response("application/javascript; charset=utf-8", RELAY_MOQ)
 }
 
 pub async fn index() -> impl IntoResponse {

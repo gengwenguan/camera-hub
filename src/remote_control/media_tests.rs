@@ -44,6 +44,145 @@ fn media_request(hub: &Hub, room: &str, token: &str, kind: &str) -> reqwest::Req
         .bearer_auth(token)
 }
 
+fn ticket_request(hub: &Hub, room: &str, token: &str) -> reqwest::RequestBuilder {
+    hub.client.post(format!("{}{ROOMS}/{room}/media/ticket", hub.https)).bearer_auth(token)
+}
+
+async fn ticket(hub: &Hub, room: &str, token: &str) -> String {
+    let response = ticket_request(hub, room, token).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let info: Value = response.json().await.unwrap();
+    assert_eq!(info["port"], hub.udp.port());
+    assert_eq!(info["path"], "/api/v1/remote-control/media/moq");
+    assert_eq!(info["namespace"], "room-media");
+    assert_eq!(info["instanceId"], "phone");
+    assert_eq!(info["expiresInMs"], 10_000);
+    info["ticket"].as_str().unwrap().into()
+}
+
+async fn connect_viewer(
+    hub: &Hub, token: &str, path: &str, incoming: &origin::Producer,
+) -> Result<Connection, moq_tokio_v22::Error> {
+    tokio::time::timeout(WAIT, phone_client(&hub.dir.join("cert.pem"), token)
+        .with_subscriber(incoming.clone())
+        .connect(format!("https://{}{path}", hub.udp).parse::<reqwest::Url>().unwrap())).await.unwrap()
+}
+
+async fn next_media_frame(group: &mut moq_net_v22::group::Consumer) -> frame::Frame {
+    tokio::time::timeout(WAIT, group.read_frame()).await.unwrap().unwrap().unwrap()
+}
+
+async fn next_media_group(reader: &mut track::Ordered) -> moq_net_v22::group::Consumer {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match reader.next_item().await.unwrap() {
+                Some(track::Item::Group(group)) => return group,
+                Some(track::Item::Gap { .. }) => (),
+                _ => panic!("viewer media track closed"),
+            }
+        }
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn webtransport_viewer_forwards_original_video_and_audio_without_control_routes() {
+    let hub = Hub::start().await;
+    let a = hub.create("a").await;
+    let b = hub.create("b").await;
+    let (_phone, video, mut audio) = publishing(&hub, "a", "ctrl-a", &a).await;
+    let (_other, _other_video, _other_audio) = publishing(&hub, "b", "ctrl-b", &b).await;
+    for token in ["", &a.device_token, &b.controller_token] {
+        assert_eq!(ticket_request(&hub, "a", token).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    let spec = guide_tests::document(&hub, "a", &a.controller_token).await;
+    assert_eq!(spec["x-room-context"]["mediaMoqSupported"], true);
+    assert_eq!(spec["paths"]["/media/ticket"]["post"]["operationId"], "issueRoomMediaTicket");
+
+    let incoming = moq_tokio_v22::origin::spawn();
+    let path = "/api/v1/remote-control/media/moq";
+    let credential = ticket(&hub, "a", &a.controller_token).await;
+    assert!(connect_viewer(&hub, &a.device_token, path, &incoming).await.is_err());
+    assert!(connect_viewer(&hub, &a.controller_token, path, &incoming).await.is_err());
+    assert!(connect_viewer(&hub, &credential, "/wrong", &incoming).await.is_err());
+    let connection = connect_viewer(&hub, &credential, path, &incoming).await.unwrap();
+    assert!(connect_viewer(&hub, &credential, path, &incoming).await.is_err());
+    let mut found = incoming.consume().follow("room-media", None).unwrap();
+    let broadcast = tokio::time::timeout(WAIT, found.available()).await.unwrap().unwrap().unwrap();
+    for wrong in ["remote/a/device", "remote/b/device", "remote/a/control/ctrl-a"] {
+        let mut found = incoming.consume().follow(wrong, None).unwrap();
+        assert!(!matches!(tokio::time::timeout(Duration::from_millis(100), found.available()).await, Ok(Ok(Some(_)))));
+    }
+    for wrong in ["commands", "results", "catalog", "screenshots"] {
+        if let Ok(track) = broadcast.track(wrong) {
+            assert!(!matches!(tokio::time::timeout(Duration::from_millis(100), track.subscribe(None)).await, Ok(Ok(_))));
+        }
+    }
+
+    let mut downstream_video = broadcast.track("video").unwrap().subscribe(None).await.unwrap().ordered();
+    demand(&video, true).await;
+    assert!(!audio.demand().wanted());
+    let first = packet("phone", 1_000_000, IDR);
+    let second = packet("phone", 1_033_333, DELTA1);
+    let mut g = video.append_group(frame(1_000_000, &first)).unwrap();
+    g.write_frame(frame(1_033_333, &second)).unwrap();
+    g.finish().unwrap();
+    let mut received = next_media_group(&mut downstream_video).await;
+    assert_eq!(received.start, 1_000_000);
+    assert_eq!(next_media_frame(&mut received).await.payload, first);
+    let frame = next_media_frame(&mut received).await;
+    assert_eq!(frame.payload, second);
+    assert_eq!(frame.timestamp.value(), 1_033_333);
+    drop(received);
+
+    let mut downstream_audio = broadcast.track("audio").unwrap().subscribe(None).await.unwrap().ordered();
+    demand(&audio, true).await;
+    let sound = packet("phone", 1_050_000, OPUS);
+    audio.write_frame(self::frame(1_050_000, &sound)).unwrap();
+    assert_eq!(next_media_frame(&mut next_media_group(&mut downstream_audio).await).await.payload, sound);
+    drop(downstream_audio);
+    demand(&audio, false).await;
+    assert!(video.demand().wanted());
+
+    let stale_ticket = ticket(&hub, "a", &a.controller_token).await;
+    hub.delete("a").await;
+    tokio::time::timeout(WAIT, connection.closed()).await.unwrap();
+    demand(&video, false).await;
+    assert!(connect_viewer(&hub, &stale_ticket, path, &incoming).await.is_err());
+    hub.wait_for("b", &b.controller_token, Some("phone")).await;
+}
+
+#[tokio::test]
+async fn webtransport_viewer_and_https_share_media_viewer_capacity() {
+    let hub = Hub::start().await;
+    let tokens = hub.create("room").await;
+    let (_phone, mut video, _audio) = publishing(&hub, "room", "control", &tokens).await;
+    let incoming = moq_tokio_v22::origin::spawn();
+    let credential = ticket(&hub, "room", &tokens.controller_token).await;
+    let connection = connect_viewer(&hub, &credential, "/api/v1/remote-control/media/moq", &incoming).await.unwrap();
+    let mut followed = incoming.consume().follow("room-media", None).unwrap();
+    let broadcast = tokio::time::timeout(WAIT, followed.available()).await.unwrap().unwrap().unwrap();
+    let mut read = broadcast.track("video").unwrap().subscribe(None).await.unwrap().ordered();
+    demand(&video, true).await;
+    let first = packet("phone", 1_000_000, IDR);
+    video.write_frame(frame(1_000_000, &first)).unwrap();
+    assert_eq!(next_media_frame(&mut next_media_group(&mut read).await).await.payload, first);
+
+    let mut viewers = Vec::new();
+    for index in 1..=3 {
+        let task = tokio::spawn(media_request(&hub, "room", &tokens.controller_token, "video").send());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let pts = 1_000_000 + index * 50_000;
+        video.write_frame(frame(pts, &packet("phone", pts, IDR))).unwrap();
+        viewers.push(Reader::from(task).await);
+    }
+    let extra = media_request(&hub, "room", &tokens.controller_token, "video").send().await.unwrap();
+    assert_eq!(extra.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(read);
+    drop(viewers);
+    connection.abort(SessionError::Cancel.into());
+    demand(&video, false).await;
+}
+
 async fn publishing(
     hub: &Hub,
     room: &str,

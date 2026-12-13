@@ -2,7 +2,13 @@
 
 Hub 把控制端的 HTTPS 请求转换成设备的 MoQ 命令，再把设备执行结果返回给控制端。手机主动连接 Hub；命令、结果、就绪通知和保活都使用这条 MoQT 会话。手机所在网络只需能访问 Hub 的 UDP 端口，无需给手机申请证书或配置入站端口。
 
-Hub 支持房间管理、按需截图、单次点击，以及 H.264 屏幕视频和可选 Opus 播放音频转发。手机远控 MoQ APK 0.1.84 起支持主动加入房间。房间可以在没有采集授权时上线。
+Hub 支持房间管理、按需截图、单次点击、滑动、返回 / 主屏 / 最近任务，以及 H.264 屏幕视频和可选 Opus 播放音频转发。手机远控 MoQ APK 0.1.84 起支持主动加入房间；新增动作需 Hub 0.6.5 和手机 0.1.87。房间可以在没有采集授权时上线。
+
+0.6.5 已在 MI6 验证网页返回、主屏、最近任务、左右桌面切换、上下设置滚动，
+以及基于新截图引用的 AI 滑动和主屏接口；视频持续可用、实例未变化。
+20 项 Rust 中继回归和桌面 / 触屏旋转 / 旧设备浏览器矩阵通过，两端构建及 Lint 通过。
+实机证据位于仓库外 `/private/tmp/camera-hub-065-live/`；K50 和真实 Android 10+
+播放音频未在此轮复测。
 
 ## 启用
 
@@ -38,20 +44,25 @@ export CAMERA_HUB_REMOTE_CONTROL_BIND='[::]:4443'
 底部「更多」打开设置 / 状态 / 帮助面板；视频、截图、声音、刷新及重新连接均在设置中。
 「专注」隐藏工具栏、等比放大画面，「显示控制」恢复。触屏设备横屏观看时自动专注，
 竖屏观看横向画面时旋转适配并反向映射点击坐标；手动专注不会因转回竖屏被取消。
-返回、主屏、最近任务按钮暂不可用，帮助中说明当前中继能力边界。
-画面浮层显示最近 3 秒的实际绘制帧率和媒体接收码率；尚未进行两端校时，
-端到端延时显示「—」，不能把 Hub 收包确认作为浏览器显示时间。
+0.6.5 起按手机声明的能力启用返回、主屏、最近任务按钮和滑动。
+画面浮层显示最近 3 秒的实际绘制帧率、媒体接收码率和视频端到端延时中位数。
+延时由 Hub 0.6.6 与手机 0.1.88 配合估算，口径为手机采样到网页绘制，
+「状态」同时显示校时误差；截图、旧设备、没有有效校准或画面停顿时显示「—」。
+0.6.7 可在「更多 → 设置 → 音视频传输」选择「MoQ（实验）」。默认 HTTPS；
+MoQ 建连、首包或后续媒体超时会回退该轨的 HTTPS，状态页显示各轨实际传输方式。
 
 - 支持 WebCodecs 的 HTTPS 浏览器默认播放 H.264 视频；也可切换到「截图」并手动刷新。
-- 点击画面发送单次点击，使用当前画面的实例和帧引用；截图模式点击完成后重新取图。
-  当前 Hub 只转发点击，不支持滑动、拖动、键盘输入或系统返回键。拖动画面不会转换成点击。
+- 点击或滑动画面使用手势开始时所见画面的实例和帧引用；滑动在松手后发送起终点，
+  自动反向映射显示旋转，时长限制在 80–400 ms。截图模式动作完成后重新取图。
+  取消、多指、布局变化和回到原点的滑动不会转换成点击；不支持连续拖动或键盘输入。
 - 设备声明音频能力时可点「开启声音」，经独立 HTTPS 流播放 Opus。MI6 / Android 9
   不支持应用播放声音采集，因此声音按钮不可用。真实 Android 10+ 音频需另行验证。
 - 切换画面模式取消旧视频流；断开、关闭或页面进入后台会释放视频与音频订阅。
-  回到页面后需重新连接。失败的点击不会自动重发。
+  回到页面后需重新连接。失败的动作不会自动重发。
 
-页面不直接连接手机地址。链路为浏览器 HTTPS → Hub → 手机主动建立的 MoQT 连接。
-当前播放器按到达顺序即时播放，不提供精确音画同步或端到端延时统计。
+页面不直接连接手机地址。浏览器用 HTTPS 访问 Hub 的控制、截图与校时接口，
+音视频默认经 HTTPS，也可选 MoQ/WebTransport；手机到 Hub 始终沿用主动建立的 MoQT 连接。
+播放器按到达顺序即时播放，不提供精确音画同步。
 
 用手机能访问且证书信任的 Hub HTTPS 域名打开管理页，复制显示的设备接入地址。在手机 App 首页的「Hub 中继 → 配置 Hub 房间」填写该地址、房间 ID 和设备令牌（0.1.84 的入口在「可选增强」中）。手机无需配置自己的公网域名。操作房间 API 时使用控制端令牌。
 
@@ -65,12 +76,49 @@ export CAMERA_HUB_REMOTE_CONTROL_BIND='[::]:4443'
 | `GET /rooms` | 管理员 | 返回 `rooms` 列表、连接状态及设备连接使用的 `devicePort` |
 | `DELETE /rooms/{roomId}` | 管理员 | 删除房间并断开现有设备连接，两个令牌立即失效 |
 | `GET /rooms/{roomId}/status` | 房间控制端 | 返回 `roomId`、`deviceId`、`connected`、`snapshotSupported`、`videoSupported`、`audioSupported`；设备就绪时还返回 `instanceId` |
+| `GET /rooms/{roomId}/guide` | 房间控制端 | 生成本房间专用 Markdown AI 接入指南，离线仍可读 |
+| `GET /rooms/{roomId}/openapi.yaml` | 房间控制端 | 当前房间的 OpenAPI；按本次设备连接声明的能力筛选 |
+| `GET /rooms/{roomId}/openapi.json` | 房间控制端 | 同一契约的 JSON 格式 |
 | `GET /rooms/{roomId}/screen/latest.jpg` | 房间控制端 | 按需获取一张 JPEG；`X-Frame-Metadata` 中的 `instanceId`、`frameId` 和 `screenEpoch` 都属于响应正文中的这张图 |
 | `POST /rooms/{roomId}/actions/tap` | 房间控制端 | 转发点击，返回设备的 HTTP 状态码与 JSON 结果 |
+| `POST /rooms/{roomId}/actions/swipe` | 房间控制端 | 归一化起终点、帧引用及 50–5000 ms 时长；设备校验并执行 |
+| `POST /rooms/{roomId}/actions/global` | 房间控制端 | 当前实例的 BACK / HOME / RECENTS，无需帧引用 |
 | `GET /rooms/{roomId}/screen/video` | 房间控制端 | 连续返回 H.264 Annex B 视频包，从关键帧开始，不转码 |
+| `POST /rooms/{roomId}/clock` | 房间控制端 | 设备支持时获取视频校时回执，供客户端估算画面延时 |
+| `POST /rooms/{roomId}/media/ticket` | 房间控制端 | 签发一次性 MoQ 观看票据 |
 | `GET /rooms/{roomId}/screen/audio` | 房间控制端 | 连续返回 Opus 音频包；可以单独开启或停止 |
 
 `roomId` 和 `deviceId` 可用 1–64 个 ASCII 字母、数字、连字符或下划线。房间最多 64 个，每个房间同时路由到一条已就绪的设备会话。更换令牌可删除后重新创建房间。
+
+### AI 专用接入（0.6.4 起）
+
+在专用远控页打开「更多 → 帮助 → 复制 AI 接入信息」，将内容交给获授权的 AI。
+复制内容含本房间的控制令牌、API 根地址、指南与契约地址。无需 Hub 管理员登录；
+AI 必须能发送带请求头的 HTTPS GET / POST，并下载、查看截图。
+仅能打开网页的阅读工具无法用 URL 片段自动完成 API 鉴权。
+
+`status` 新增 `apiBase`、`guideUrl`、`openapiUrl` 和 `authenticationRequired:true`。
+前三者是相对于当前 Hub HTTPS 源站的路径，调用方保留实际源站及端口解析；
+Hub 不从客户端可伪造的 Host / Forwarded 推导绝对地址。
+三个文档接口和状态接口均只接受本房间 Bearer 令牌，设备令牌、别的房间令牌或
+仅管理员 Cookie 均不能读取。响应带 `Cache-Control: no-store` 和 `Vary: Authorization`。
+
+Hub 使用 [固定指南模板](remote-control-ai-guide.md)、
+[统一 OpenAPI 契约](remote-control-openapi.yaml) 和实时房间状态生成内容。
+不抓取手机直连页面后替换地址。房间专用契约的 `servers.url` 绑定当前房间，
+路径缩短为 `/status`、`/actions/tap` 等；不包含建房、删房、房间列表或管理员认证方案。
+在线时按设备声明筛选截图、视频、音频及动作；离线时保留状态、指南和契约接口。
+设备 Catalog 的 `control.actions` 声明 `tap`、`swipe`、`global`。
+缺失该字段的旧设备仅兼容点击；未知动作名忽略。状态接口返回 `tapSupported`、
+`swipeSupported`、`globalActionsSupported`，不支持的动作返回 `501 action_not_supported`，
+不会转发到设备。三类动作共用一个执行槽，滑动等待上限为时长加 5 秒。
+`x-room-context` / 指南 JSON 提供生成时间与连接实例。
+
+设备声明协议能力不等于系统采集权限已授权：当前协议没有上报手机版本和
+各系统权限，明确返回 `deviceVersion:null`、`permissionState:"unknown"`。
+实例或连接状态变化后需重新获取契约；系统权限和采集就绪以实际调用结果为准。
+基础 AI 循环为读取指南 / 契约 / 状态、截图、查看图像、携带帧引用点击、再次截图。
+当前不支持滑动、输入、解锁、UI 树等直连能力；动作结果未知时禁止自动重发。
 
 AI 客户端先检查 `connected`，再用房间令牌请求截图。`snapshotSupported` 表示设备在本次连接中声明了截图协议，当前系统权限是否允许截图以请求结果为准。成功响应是 `image/jpeg`，另外提供 `X-Frame-Id` 和 `X-Screen-Epoch`。查看图片后，复制 `X-Frame-Metadata` 中的 `instanceId` 和 `frameId` 发起点击；`point` 是相对该图的归一化坐标。例如截图返回帧 `"42"` 时：
 
@@ -83,7 +131,7 @@ AI 客户端先检查 `connected`，再用房间令牌请求截图。`snapshotSu
 }
 ```
 
-设备离线时返回 `503 device_offline`；连接实例变化时返回 `409 device_instance_changed`；本房间已有动作在等待结果时返回 `429 device_busy`。如果动作已经受理，但随后设备断开或在 5 秒内未返回结果，Hub 返回 `502` 或 `504 action_outcome_unknown`。Hub 不重发；控制端应先确认设备状态，再决定是否发起新动作。
+设备离线时返回 `503 device_offline`；连接实例变化时返回 `409 device_instance_changed`；本房间已有动作在等待结果时返回 `429 device_busy`。如果动作已经受理，但随后设备断开或超过等待预算未返回结果，Hub 返回 `502` 或 `504 action_outcome_unknown`。点击和系统按键预算为 5 秒，滑动为 `durationMs` 加 5 秒。Hub 不重发；控制端应先确认设备状态，再决定是否发起新动作。
 
 每条已就绪连接允许一个截图请求和一个动作同时进行。截图不占动作名额；再次并发取图会得到 `429 snapshot_busy`。未声明截图能力时返回 `501 snapshot_not_supported`。截图超过 5 秒（包括取回 JPEG）返回 `504 snapshot_timeout`，房间继续在线；引用或数据无效时返回 `502 invalid_snapshot`。截图过程中设备连接被替换或撤销时返回 `409 device_connection_changed`；重新检查房间状态再取图，不会收到上一条连接的画面。Hub 不在空闲时抓屏，不把 JPEG 写入磁盘。
 
@@ -99,6 +147,30 @@ AI 客户端先检查 `connected`，再用房间令牌请求截图。`snapshotSu
 | 音频 `type:"audio"` | `instanceId`、`generation`、`timestampUs`、`codec:"opus"`、`sampleRate:48000`、`channels:2`。每个 group 一包，是手机播放声音，不是麦克风录音。 |
 
 Hub 收到首个有效包才返回 `200`。房间离线为 `503 device_offline`，未声明该轨为 `501 media_not_supported`，订阅达到上限为 `429 media_viewer_limit`，4 秒无首包为 `504 media_start_timeout`；轨道已结束或首包无效为 `503 media_unavailable`。设备连接在等首包时被替换为 `409 device_connection_changed`。响应已经开始后，断开、撤销或换设备会结束旧响应；需要继续观看时重新查房间状态、重新发 GET。已送到客户端的字节不能撤回。Hub 为每个响应保留 2 包的发送队列，队列满且 750 毫秒不能腾出空间时结束该慢读者的订阅。
+
+#### 可选 WebTransport 下行
+
+- 用 HTTPS 房间 Bearer 令牌 `POST /media/ticket`。响应的 `port` 与手机接入端口相同
+  （APK 默认 UDP 4443），`path` 是此 UDP 监听上的 WebTransport 观看路径。浏览器使用网页
+  的 HTTPS 主机名和正常证书校验，不把房间令牌或票据放进查询参数。
+- 票据只在签发时对应的设备连接有效，保留 10 秒、只使用一次，放入 MoQT draft-22
+  的 SETUP OUT_OF_BAND token。每个会话只发布独立命名空间 `room-media` 下兼容的
+  `video`、`audio` 可靠轨，不提供控制、结果、截图等轨道，也不接收客户端发布。
+  撤销房间或替换设备即关闭旧观看会话。
+- 音频和视频按需订阅，可复用一个观看会话。媒体和 HTTPS 共用每轨四个观看名额；
+  每个 WebTransport 会话缓存池上限 768 KiB。Hub 沿用相同的帧校验与设备消费确认，
+  不更改编码包或采样时间；MoQ 自带对象边界，不加 HTTPS 的外层长度前缀。
+- 浏览器需要支持 WebTransport，观看端必须能直达 UDP 端口，仅映射 TCP 的代理不能承载。
+  网页从开始尝试到收到媒体包以 4 秒为上限，后续媒体停顿也会回退 HTTPS。单轨错误
+  不影响点击、截图或校时，静音取消该音频订阅。
+
+0.6.7（51）已在 MI6（手机端仍为 0.1.88）实测。用同一台 Mac Chromium、同一房间和
+同一网络交替测量，每种方式各两段 8 秒：HTTPS 的逐帧延时 P95 为 53.6–56.2 ms，
+MoQ 为 51.4–54.1 ms；两种方式都没有超过 250 ms 的帧间停顿。这组短测看不出明确
+延时优势。主动关闭已在播放的 WebTransport 后约 0.79 秒恢复 HTTPS 画面；向无响应的
+UDP 端口建连也能回退，HTTPS 主屏及截图通过。H.264 和 Opus 的真实 WebTransport
+传输已在本机协议测试验证，MI6 不支持采集播放音频。未评估公网弱网收益。
+25 项中继 Rust 测试、浏览器相关回归、APK 构建及 Lint 通过，摄像头播放器包哈希不变。
 
 ## 设备接入约定
 
@@ -118,6 +190,24 @@ Hub 收到首个有效包才返回 `200`。房间离线为 `503 device_offline`�
 `videoSupported` / `audioSupported` 表示本次设备连接声明了对应格式，不保证 Android 此刻已授权或编码器能立即产出首包。设备应按轨道订阅需求开启/停止采集，某轨暂时不可用时保持设备控制连接。当前 Hub 使用可靠媒体流，不订阅 `video-datagram` / `audio-datagram`。
 
 Hub 作为设备这一跳的视频消费者，在原有可靠 `commands` 上发送累计 `{"type":"videoConsumed","timestampUs":"…",…}`，与点击和保活共用序号。多个观看者只推进同一连接已读的最大视频 PTS；旧读者不会把进度拉回。这个确认表示 **Hub 已读到视频对象**，不表示网页已解码或绘制。控制端不需要发送成功回执。音频不占视频的确认窗口。
+
+#### 视频延时
+
+手机 Catalog 的 `control.videoClock:true` 与兼容视频轨共同启用 `videoClockSupported`。
+前台有新视频画面时，网页最多每 5 秒发一次无正文的 `POST /clock`；动作忙或手势进行中时跳过。
+Hub 复用设备的 commands/results 轨发送 `type:"clock"`，`id` 为命令 `seq` 的十进制字符串。
+手机在 Android 事件线程直接回执 `type:"clock"`、`id`、`instanceId`、`receiveTimeUs` 和
+`sendTimeUs`，与视频采样使用同源 `System.nanoTime()`，不等待动作执行。每房间一个在途，
+间隔至少 2 秒，1 秒无有效回执只结束探测；迟到回执不参与后续探测。
+
+浏览器从最近 30 秒选扣除手机处理时间后往返最短的样本，拒绝剩余往返超过 250 ms 的样本，
+按四时间戳估算偏差，误差估计为剩余往返的一半（显示时另计 1 ms 取整余量）。
+只统计实际绘制的帧，不把 Hub 收包或浏览器解码时间当作端到端。该估值包含编码、
+传输、Hub 等待和解码，不包含输入响应、手机采样前的处理或浏览器物理扫屏时间。
+
+MI6 与 Mac Chromium 实测中位数 38 ms（所见校时误差约 ±13 ms）；浏览器解码后
+人为加 100 ms 等待时中位数为 134 ms。Hub 0.6.6 配旧手机 0.1.87 的视频、截图、
+主屏操作正常，网页不发探测。23 项 Hub 中继用例及新旧客户端浏览器回归通过。
 
 ### 可选截图轨
 
@@ -175,3 +265,18 @@ MI6 已安装 Hub 0.6.3（47）。无登录状态 Chromium 打开原分享链接
 释放订阅通过。覆盖升级保留原配置、会话与房间，摄像头 / 组件 / 语音服务恢复。
 本次使用 ADB 唤醒并解除无密码锁屏作为测试前置条件，测试后恢复原熄屏时长与熄屏状态；
 这不构成中继唤醒能力的验证。手机 Chrome 实机、跨网络长时间观看及 Android 10+ 真实音频仍未覆盖。
+
+0.6.4 新增 3 项指南 / 契约回归，连同既有房间用例共 17 项通过。覆盖 HTTPS 限制、
+控制令牌与设备令牌区分、跨房间隔离、管理员 Cookie 不替代令牌、删房撤权、
+离线发现、就绪前不发布能力、连接替换后更新契约、引用闭包和 Host / Forwarded 不影响地址。
+完整 OpenAPI 与运行时房间契约通过 OpenAPI 3.0 校验；网页离线复制、剪贴板拒绝提示、
+无凭据禁用复制和完整 Hub 路由下的匿名指南读取通过。Rust 构建、Web 检查 / 构建、
+APK 构建与 Android Lint 通过；未采集覆盖率百分比。
+
+MI6 已安装 Hub 0.6.4（48），手机远控仍为 0.1.86（87）。仅用房间 Bearer 令牌完成
+「读取指南 → 读取契约 → 截图 → 按所见截图点击『我的设备』→ 再截图确认」；
+实机契约包含截图、视频和点击，不包含 Android 9 不支持的应用播放音频。
+无登录状态 Chromium 的「更多 → 帮助 → 复制 AI 接入信息」通过，页面无脚本错误，
+也没有管理员链接或会话 Cookie。覆盖升级保留原配置、证书、房间与登录会话，
+摄像头 / 组件 / 语音服务恢复。使用 ADB 设置测试前置画面，结束后恢复熄屏设置；
+上述结果不代表已支持中继解锁，也未扩大跨网络、手机 Chrome 和 Android 10+ 音频验证范围。

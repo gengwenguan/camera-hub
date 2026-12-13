@@ -1,4 +1,4 @@
-import { readRecords, mediaPacket, tapPoint } from "./phone-stream.js";
+import { readRecords, mediaPacket, tapPoint, VideoLatency } from "./phone-stream.js";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
@@ -28,6 +28,7 @@ if (shared) {
     $("roomLabel").textContent = access.room || "—";
 }
 const supportedVideo = isSecureContext && typeof VideoDecoder === "function";
+const supportedMoq = isSecureContext && typeof WebTransport === "function";
 if (!supportedVideo) {
     $("mode").value = "snapshot";
     $("mode").options[0].disabled = true;
@@ -46,6 +47,17 @@ function feedback(text, error = false) {
     $("action").textContent = text;
     $("action").dataset.error = String(error);
     if (text) feedbackTimer = setTimeout(() => { $("action").textContent = ""; }, error ? 6000 : 2000);
+}
+function updateActions() {
+    const s = session;
+    for (const button of document.querySelectorAll("[data-global-action]")) {
+        button.disabled = !s?.capabilities?.globalActionsSupported || s.actionBusy;
+        button.title = !s?.capabilities ? "等待手机连接" : !s.capabilities.globalActionsSupported
+            ? "请升级手机 App 以支持此操作" : s.actionBusy ? "正在执行动作" : "";
+    }
+    $("gestureHint").textContent = s?.capabilities && !s.capabilities.swipeSupported
+        ? "当前手机仅支持点击，请升级手机 App 后使用滑动。"
+        : "点击或滑动画面可操作，滑动在松手后执行。按钮按手机能力启用。";
 }
 function setFocusMode(enabled, automatic = false) {
     pointer = null;
@@ -124,6 +136,13 @@ function renderMetrics() {
     }
     $("liveFrameRate").textContent = $("frameRateStatus").textContent = fps;
     $("liveBitrate").textContent = $("bitrateStatus").textContent = bitrate;
+    const latency = s?.video?.latency?.read(now);
+    const value = latency ? `约 ${latency.ms} ms` : "—";
+    $("liveLatency").textContent = value;
+    $("latencyStatus").textContent = latency ? `${value} · 校时误差约 ±${latency.error} ms`
+        : !s?.capabilities ? "—" : $("mode").value !== "video" ? "仅视频模式测量"
+        : !s.capabilities.videoClockSupported ? "当前设备不支持" : "暂无有效测量";
+    if (s?.video) void probeVideoClock(s, s.video, now);
 }
 
 const errors = {
@@ -135,7 +154,8 @@ const errors = {
     device_instance_changed: "手机服务已重启，请重新连接。",
     device_connection_changed: "房间设备已变化，请重新连接。",
     device_busy: "手机正处理其他动作，请稍后再试。",
-    action_outcome_unknown: "点击结果未知，请先查看画面再决定是否再次操作。",
+    action_not_supported: "当前手机未提供此操作，请升级手机 App 后重新连接。",
+    action_outcome_unknown: "操作结果未知，请先查看画面再决定是否再次操作。",
 };
 
 async function request(s, path, options = {}, signal = s.abort.signal) {
@@ -151,24 +171,136 @@ async function request(s, path, options = {}, signal = s.abort.signal) {
     return response;
 }
 
+const MOQ_MEDIA_MS = 4000;
+const MOQ_PATH = "/api/v1/remote-control/media/moq";
+
+function stopMoq(s) {
+    s.moq?.abort.abort();
+    s.moq = null;
+}
+function releaseIdleMoq(s) {
+    if (s.video?.transport !== "moq" && s.audio?.transport !== "moq") stopMoq(s);
+}
+function getMoq(s) {
+    if (!s.moq) {
+        const abort = new AbortController();
+        const promise = (async () => {
+            const module = await import("/generated/relay-moq.js");
+            const ticket = await (await request(s, "/media/ticket", { method: "POST" }, abort.signal)).json();
+            if (ticket.instanceId !== s.instanceId || ticket.path !== MOQ_PATH || ticket.namespace !== "room-media" ||
+                !Number.isInteger(ticket.port) || ticket.port < 1 || ticket.port > 65535 ||
+                typeof ticket.ticket !== "string" || !/^[0-9a-f]{64}$/.test(ticket.ticket)) {
+                throw new Error("MoQ 观看凭据无效");
+            }
+            const url = new URL(location.origin);
+            url.port = String(ticket.port);
+            url.pathname = ticket.path;
+            return module.open({ url, namespace: ticket.namespace, ticket: ticket.ticket, signal: abort.signal });
+        })();
+        s.moq = { abort, promise };
+    }
+    return s.moq.promise;
+}
+async function untilAbort(task, signal) {
+    signal.throwIfAborted();
+    let listener;
+    const stopped = new Promise((_, reject) => {
+        listener = () => reject(signal.reason);
+        signal.addEventListener("abort", listener, { once: true });
+    });
+    try { return await Promise.race([task, stopped]); }
+    finally { signal.removeEventListener("abort", listener); }
+}
+async function readMedia(s, media, kind, accept, gap, fallback) {
+    const signal = media.abort.signal, indicator = $(`${kind}TransportStatus`);
+    signal.throwIfAborted();
+    const tryMoq = $("mediaTransport").value === "moq" && supportedMoq && s.capabilities.mediaMoqSupported;
+    let backedOff = false;
+    if (tryMoq) {
+        const attempt = new AbortController();
+        const cancel = () => attempt.abort();
+        const stop = () => clearTimeout(timer);
+        const arm = () => { stop(); timer = setTimeout(cancel, MOQ_MEDIA_MS); };
+        let timer;
+        signal.addEventListener("abort", cancel, { once: true });
+        media.failMoq = cancel;
+        media.transport = "moq";
+        indicator.textContent = "正在连接 MoQ…";
+        arm();
+        try {
+            const viewer = await untilAbort(getMoq(s), attempt.signal);
+            await untilAbort(viewer.read(kind, attempt.signal, async packet => {
+                attempt.signal.throwIfAborted();
+                arm();
+                indicator.textContent = "MoQ";
+                await accept(packet, packet.byteLength);
+            }, gap), attempt.signal);
+            throw new Error("MoQ 媒体已结束");
+        } catch {
+            if (signal.aborted) return;
+            backedOff = true;
+        } finally {
+            stop();
+            cancel();
+            signal.removeEventListener("abort", cancel);
+            media.transport = null;
+            media.failMoq = null;
+            releaseIdleMoq(s);
+        }
+        if (signal.aborted) return;
+        fallback();
+    }
+    media.transport = "https";
+    indicator.textContent = backedOff ? "HTTPS（已从 MoQ 回退）" : "HTTPS";
+    const response = await request(s, `/screen/${kind}`, {}, signal);
+    await readRecords(response.body, kind === "video" ? 256 * 1024 : 16 * 1024,
+        packet => accept(packet, packet.byteLength + 4));
+}
+
 function current(s) { return session === s && !s.abort.signal.aborted; }
+async function probeVideoClock(s, v, now) {
+    if (!v.latency || !s.picture || document.hidden || s.actionBusy || pointer ||
+        now - s.lastFrame > 1000 || v.clockProbe || now < v.nextClockAt) return;
+    v.nextClockAt = now + 5000;
+    const controller = new AbortController();
+    v.clockProbe = controller;
+    const timeout = setTimeout(() => controller.abort(), 1500);
+    try {
+        const start = performance.now();
+        const response = await request(s, "/clock", { method: "POST" }, controller.signal);
+        const reply = await response.json(), end = performance.now();
+        if (current(s) && s.video === v && !document.hidden && !controller.signal.aborted) {
+            v.latency.calibrate(reply, s.instanceId, start, end);
+        }
+    } catch {
+        // A skipped or failed probe must not change the viewer connection.
+    } finally {
+        clearTimeout(timeout);
+        v.clockProbe = null;
+    }
+}
+
 function clearPicture(s) {
     pointer = null;
     s.picture = null;
+    s.video?.latency?.clearFrames();
+    $("liveLatency").textContent = "—";
     canvas.hidden = true;
     $("empty").hidden = false;
     $("liveMetrics").hidden = true;
     $("connection").dataset.ready = "false";
     $("resolutionStatus").textContent = "—";
 }
-function showPicture(s, image, meta) {
+function showPicture(s, image, meta, videoLatency) {
     if (!current(s)) return;
     const width = image.displayWidth || image.width, height = image.displayHeight || image.height;
     const resized = canvas.width !== width || canvas.height !== height;
     if (resized) { pointer = null; canvas.width = width; canvas.height = height; }
     ctx.drawImage(image, 0, 0, width, height);
-    s.picture = { ...meta, drawnAt: performance.now() };
-    s.lastFrame = performance.now();
+    const now = performance.now();
+    s.picture = { ...meta, drawnAt: now };
+    s.lastFrame = now;
+    videoLatency?.draw(now, image.timestamp);
     s.draws.push(s.lastFrame);
     s.draws = s.draws.filter(at => s.lastFrame - at <= 3000);
     canvas.hidden = false;
@@ -180,9 +312,12 @@ function showPicture(s, image, meta) {
 }
 function stopVideo(s) {
     s.video?.abort.abort();
+    s.video?.clockProbe?.abort();
     if (s.video?.decoder?.state !== "closed") s.video?.decoder?.close();
     if (s.video) s.video.metadata.clear();
     s.video = null;
+    $("videoTransportStatus").textContent = "—";
+    releaseIdleMoq(s);
 }
 function stopAudio(s) {
     const audio = s.audio;
@@ -195,12 +330,15 @@ function stopAudio(s) {
     }
     $("sound").textContent = "开启声音";
     $("sound").setAttribute("aria-pressed", "false");
+    $("audioTransportStatus").textContent = "—";
+    releaseIdleMoq(s);
 }
 function disconnect(text = "已断开。") {
     pointer = null;
     feedback("");
     const s = session;
     session = null;
+    updateActions();
     if (s) {
         s.abort.abort();
         stopVideo(s);
@@ -217,6 +355,7 @@ function disconnect(text = "已断开。") {
     $("room").disabled = false;
     $("token").disabled = false;
     $("token").value = "";
+    $("copyAiAccess").disabled = !(shared && validAccess(access));
     for (const id of ["refresh", "disconnect", "sound"]) $(id).disabled = true;
     setStatus(text);
     $("audioStatus").textContent = "";
@@ -246,7 +385,8 @@ async function snapshot(s) {
     }
 }
 async function video(s) {
-    const v = { abort: new AbortController(), decoder: null, metadata: new Map(), generation: null, waitingKey: true };
+    const v = { abort: new AbortController(), decoder: null, metadata: new Map(), generation: null, waitingKey: true,
+        latency: s.capabilities.videoClockSupported ? new VideoLatency() : null, nextClockAt: 0, clockProbe: null };
     s.video = v;
     const active = () => current(s) && s.video === v;
     const fail = (error) => {
@@ -255,11 +395,17 @@ async function video(s) {
         clearPicture(s);
         setStatus(`视频已停止：${error.message}。可切换截图或重新连接。`, true);
     };
+    const resetDecoder = () => {
+        if (v.decoder?.state !== "closed") v.decoder?.close();
+        v.decoder = null;
+        v.metadata.clear();
+        v.generation = null;
+        v.waitingKey = true;
+    };
     try {
-        const response = await request(s, "/screen/video", {}, v.abort.signal);
-        await readRecords(response.body, 256 * 1024, async (packet) => {
+        await readMedia(s, v, "video", async (packet, bytes) => {
             if (!active()) return;
-            received(s, packet.byteLength + 4);
+            received(s, bytes);
             const { meta, timestamp, data } = mediaPacket(packet, s.instanceId, "frame");
             if (!/^avc1\.[0-9a-f]{6}$/i.test(meta.codec) || !meta.screenEpoch ||
                 !Number.isInteger(meta.width) || !Number.isInteger(meta.height) ||
@@ -283,7 +429,7 @@ async function video(s) {
                             const m = v.metadata.get(frame.timestamp);
                             v.metadata.delete(frame.timestamp);
                             if (active() && v.decoder === decoder && m && performance.now() - m.receivedAt < 1000) {
-                                showPicture(s, frame, m);
+                                showPicture(s, frame, m, v.latency);
                                 setStatus("视频已连接 · 通过 Hub 中继 · 点击画面可操作");
                             }
                         } finally { frame.close(); }
@@ -297,6 +443,12 @@ async function video(s) {
             v.waitingKey = false;
             v.metadata.set(timestamp, { ...meta, receivedAt: performance.now() });
             v.decoder.decode(new EncodedVideoChunk({ type: meta.keyFrame ? "key" : "delta", timestamp, data }));
+        }, resetDecoder, () => {
+            if (!active()) return;
+            resetDecoder();
+            clearPicture(s);
+            s.lastFrame = performance.now();
+            setStatus("MoQ 视频未能持续播放，正在切换 HTTPS…");
         });
         fail(new Error("媒体连接结束"));
     } catch (error) { fail(error); }
@@ -332,6 +484,8 @@ async function connect({ token, room }) {
     $("room").disabled = true;
     $("token").disabled = true;
     $("disconnect").disabled = false;
+    $("copyAiAccess").disabled = false;
+    $("aiAccessStatus").textContent = "接入信息包含本房间控制令牌，只交给获授权的 AI 或使用者。";
     $("reconnect").hidden = true;
     setStatus("正在检查房间…");
     try {
@@ -340,6 +494,9 @@ async function connect({ token, room }) {
         if (!capabilities.connected) throw new Error(errors.device_offline);
         s.capabilities = capabilities;
         s.instanceId = capabilities.instanceId;
+        updateActions();
+        $("mediaTransport").options[1].disabled = !supportedMoq || !capabilities.mediaMoqSupported;
+        if ($("mediaTransport").options[1].disabled) $("mediaTransport").value = "https";
         $("connectForm").hidden = true;
         $("credentialHint").hidden = true;
         panel.close();
@@ -347,8 +504,11 @@ async function connect({ token, room }) {
         $("audioStatus").textContent = capabilities.audioSupported ? "声音可按需开启。" : "这台手机未提供播放音频（MI6 / Android 9 不支持）。";
         s.watchdog = setInterval(() => {
             if (s.video && performance.now() - s.lastFrame > 6000) {
-                stopVideo(s); clearPicture(s);
-                setStatus("超过 6 秒没有新画面，请重新连接或切换截图。", true);
+                if (s.video.failMoq) s.video.failMoq();
+                else {
+                    stopVideo(s); clearPicture(s);
+                    setStatus("超过 6 秒没有新画面，请重新连接或切换截图。", true);
+                }
             }
         }, 1000);
         if (!capabilities.videoSupported) $("mode").value = "snapshot";
@@ -364,46 +524,88 @@ $("mode").addEventListener("change", () => {
     $("modeSummary").textContent = `中继 · ${$("mode").value === "video" ? "视频" : "截图"}`;
     if (session?.capabilities) void setMode(session);
 });
+$("mediaTransport").addEventListener("change", () => {
+    const s = session;
+    if (!s?.capabilities) return;
+    const sound = Boolean(s.audio);
+    stopAudio(s);
+    stopVideo(s);
+    if (sound) void startAudio(s);
+    if ($("mode").value === "video") void setMode(s);
+});
 $("refresh").addEventListener("click", () => { if (session) void snapshot(session); });
 $("disconnect").addEventListener("click", () => disconnect());
 
-// Ignore drags: the relay currently supports a single tap, not swipe gestures.
+function picturePoint(rect, rotation, x, y) {
+    const point = tapPoint(rect, x, y);
+    return point && (rotation === 90 ? { x: point.y, y: 1 - point.x } : point);
+}
+
+async function sendAction(s, name, fields, label) {
+    if (!current(s) || s.actionBusy) return;
+    pointer = null;
+    s.actionBusy = true;
+    updateActions();
+    feedback(`正在发送${label}…`);
+    try {
+        const body = { requestId: crypto.randomUUID(), instanceId: s.instanceId, ...fields };
+        const result = await (await request(s, `/actions/${name}`, { method: "POST",
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
+        if (!current(s)) return;
+        feedback(result.status === "completed" ? `${label}已完成` : `${label}已受理，请确认画面。`);
+        if ($("mode").value === "snapshot" && !s.snapshotBusy) await snapshot(s);
+    } catch (error) {
+        if (current(s)) feedback(`${error.message}（未自动重发操作）`, true);
+    } finally {
+        s.actionBusy = false;
+        if (current(s)) updateActions();
+    }
+}
+for (const button of document.querySelectorAll("[data-global-action]")) {
+    button.addEventListener("click", () => {
+        const s = session;
+        if (s?.capabilities?.globalActionsSupported && !panel.open)
+            void sendAction(s, "global", { action: button.dataset.globalAction }, button.textContent.trim());
+    });
+}
+
 canvas.addEventListener("pointerdown", e => {
-    pointer = e.isPrimary && e.button === 0 && !panel.open
-        ? { id: e.pointerId, x: e.clientX, y: e.clientY, at: performance.now() } : null;
+    const s = session, picture = s?.picture;
+    pointer = e.isPrimary && e.button === 0 && !panel.open && picture && !s.actionBusy
+        ? { id: e.pointerId, x: e.clientX, y: e.clientY, at: performance.now(), moved: false,
+            session: s, picture, rect: canvas.getBoundingClientRect(), rotation: viewRotation } : null;
     if (pointer) canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener("pointermove", e => {
-    if (pointer && Math.hypot(pointer.x - e.clientX, pointer.y - e.clientY) > 10) pointer = null;
+    if (pointer?.id === e.pointerId && Math.hypot(pointer.x - e.clientX, pointer.y - e.clientY) > 10)
+        pointer.moved = true;
 });
 canvas.addEventListener("pointercancel", () => { pointer = null; });
 canvas.addEventListener("lostpointercapture", () => { pointer = null; });
-canvas.addEventListener("pointerup", async e => {
+canvas.addEventListener("pointerup", e => {
     const start = pointer; pointer = null;
-    if (!start || start.id !== e.pointerId || Math.hypot(start.x - e.clientX, start.y - e.clientY) > 10 ||
-        performance.now() - start.at > 700) return;
-    const s = session, picture = s?.picture, displayedPoint = tapPoint(canvas.getBoundingClientRect(), e.clientX, e.clientY);
-    const point = displayedPoint && (viewRotation === 90 ? { x: displayedPoint.y, y: 1 - displayedPoint.x } : displayedPoint);
-    if (!s || !picture || !point || s.actionBusy || panel.open) return;
-    if (performance.now() - picture.drawnAt > 5000) { feedback("画面已过期，请先刷新再点击。", true); return; }
-    s.actionBusy = true;
-    feedback("正在发送点击…");
-    try {
-        const body = { requestId: crypto.randomUUID(), instanceId: picture.instanceId, point,
-            ...(picture.frameId ? { frameId: picture.frameId } : { screenEpoch: picture.screenEpoch }) };
-        const result = await (await request(s, "/actions/tap", { method: "POST",
-            headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
-        if (!current(s)) return;
-        feedback(result.status === "completed" ? "点击已完成" : "点击已受理，请确认画面。");
-        if ($("mode").value === "snapshot" && !s.snapshotBusy) await snapshot(s);
-    } catch (error) {
-        if (current(s)) feedback(`${error.message}（未自动重发点击）`, true);
-    } finally { s.actionBusy = false; }
+    if (!start || start.id !== e.pointerId) return;
+    const s = start.session, picture = start.picture, elapsed = performance.now() - start.at;
+    if (!current(s) || !s.picture || s.actionBusy || panel.open ||
+        s.picture.screenEpoch !== picture.screenEpoch) return;
+    const rect = canvas.getBoundingClientRect();
+    if (["left", "top", "width", "height"].some(key => Math.abs(rect[key] - start.rect[key]) > 1)) return;
+    const from = picturePoint(start.rect, start.rotation, start.x, start.y);
+    const to = picturePoint(start.rect, start.rotation, e.clientX, e.clientY);
+    if (!from || !to) return;
+    if (performance.now() - picture.drawnAt > 5000) { feedback("画面已过期，请先刷新再操作。", true); return; }
+    const distance = Math.hypot(start.x - e.clientX, start.y - e.clientY);
+    const reference = picture.frameId ? { frameId: picture.frameId } : { screenEpoch: picture.screenEpoch };
+    if (start.moved || distance > 10) {
+        if (distance <= 10) return; // A gesture that returns to its origin is never a tap.
+        if (!s.capabilities.swipeSupported) { feedback(errors.action_not_supported, true); return; }
+        void sendAction(s, "swipe", { ...reference, from, to,
+            durationMs: Math.round(Math.max(80, Math.min(400, elapsed))) }, "滑动");
+    } else if (elapsed <= 700 && s.capabilities.tapSupported !== false) {
+        void sendAction(s, "tap", { ...reference, point: to }, "点击");
+    }
 });
-$("sound").addEventListener("click", async () => {
-    const s = session;
-    if (!s) return;
-    if (s.audio) { stopAudio(s); $("audioStatus").textContent = "已静音。"; return; }
+async function startAudio(s) {
     const a = { abort: new AbortController(), context: new AudioContext({ latencyHint: "interactive", sampleRate: 48000 }),
         sources: new Set(), decoder: null, nextTime: 0 };
     s.audio = a;
@@ -434,18 +636,48 @@ $("sound").addEventListener("click", async () => {
             },
         });
         a.decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
-        const response = await request(s, "/screen/audio", {}, a.abort.signal);
-        await readRecords(response.body, 16 * 1024, packet => {
+        await readMedia(s, a, "audio", (packet, bytes) => {
             if (!active()) return;
-            received(s, packet.byteLength + 4);
+            received(s, bytes);
             const { meta, timestamp, data } = mediaPacket(packet, s.instanceId, "audio");
             if (meta.codec !== "opus" || meta.sampleRate !== 48000 || meta.channels !== 2) throw new Error("声音参数无效");
             if (a.decoder.decodeQueueSize < 8) a.decoder.decode(new EncodedAudioChunk({ type: "key", timestamp, data }));
+        }, () => {}, () => {
+            $("audioStatus").textContent = "MoQ 声音不可用，正在切换 HTTPS…";
         });
         fail(new Error("音频连接结束"));
     } catch (error) { fail(error); }
+}
+$("sound").addEventListener("click", () => {
+    const s = session;
+    if (!s) return;
+    if (s.audio) { stopAudio(s); $("audioStatus").textContent = "已静音。"; return; }
+    void startAudio(s);
 });
 $("connection").addEventListener("click", () => openPanel("status", $("connection")));
+$("copyAiAccess").addEventListener("click", async () => {
+    const base = session?.base ?? (shared && validAccess(access)
+        ? `/api/v1/remote-control/rooms/${encodeURIComponent(access.room)}` : null);
+    const token = session?.token ?? (shared ? access.token : null);
+    if (!base || !token) return;
+    const apiBase = new URL(base, location.origin).href;
+    const text = [
+        "使用 Hub 中继控制此房间，仅执行我明确授权的操作。",
+        `API 根地址：${apiBase}`,
+        `专用指南：${apiBase}/guide`,
+        `OpenAPI：${apiBase}/openapi.yaml`,
+        `认证请求头：Authorization: Bearer ${token}`,
+        "先携带此请求头 GET 专用指南，再读取 OpenAPI 和 /status；无需 Hub 管理员登录。",
+        "只调用当前契约列出的接口。操作结果未知时不要自动重发，先重新截图观察。",
+        "本信息含房间控制凭据，请勿公开。",
+    ].join("\n");
+    try {
+        await navigator.clipboard.writeText(text);
+        $("aiAccessStatus").textContent = "AI 接入信息已复制，包含控制令牌。";
+    } catch {
+        $("aiAccessStatus").textContent = "未能复制，请允许浏览器访问剪贴板后重试。";
+    }
+});
 $("openPanel").addEventListener("click", () => openPanel("settings", $("openPanel")));
 $("closePanel").addEventListener("click", () => panel.close());
 panel.addEventListener("close", () => {

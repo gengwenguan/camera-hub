@@ -12,8 +12,8 @@ android {
         // The bundled ONNX Runtime release is built for Android API 27.
         minSdk = 27
         targetSdk = 35
-        versionCode = 47
-        versionName = "0.6.3"
+        versionCode = 51
+        versionName = "0.6.7"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -57,6 +57,8 @@ val buildNative by tasks.registering(Exec::class) {
     inputs.dir(rootDir.resolve("../src"))
     inputs.dir(rootDir.resolve("../vendor"))
     inputs.dir(rootDir.resolve("../web"))
+    inputs.files(rootDir.resolve("../docs/remote-control-openapi.yaml"),
+        rootDir.resolve("../docs/remote-control-ai-guide.md"))
     outputs.dir(layout.buildDirectory.dir("generated/native"))
     outputs.dir(layout.buildDirectory.dir("generated/engineAssets"))
 }

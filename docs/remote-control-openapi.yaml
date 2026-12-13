@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Camera Hub 手机远控房间
-  version: "1"
+  version: "1.4"
 servers:
   - url: /api/v1/remote-control
     description: 配置了 remote-control 的 Hub 的 HTTPS 入口
@@ -60,17 +60,54 @@ paths:
         '403': {description: 需要 HTTPS 且 TCP 对端属于可信网络}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/status:
+    x-relay-capability: always
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     get:
       operationId: getRoomStatus
       responses:
         '200':
-          description: 当前连接的就绪状态和已声明能力
+          description: 当前连接状态和声明的协议能力；不代表系统权限已就绪。发现地址相对于当前 Hub HTTPS 源站。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RoomStatus'}
         default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/guide:
+    x-relay-capability: always
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: getRoomAiGuide
+      description: 按当前房间状态和统一契约生成 Markdown；离线可读，不含令牌。
+      responses:
+        '200':
+          description: 房间 AI 接入指南
+          content:
+            text/markdown: {schema: {type: string}}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/openapi.yaml:
+    x-relay-capability: always
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: getRoomOpenApiYaml
+      description: 当前房间的 OpenAPI 3.0.3；只列本次连接声明的能力，实例变更后重新获取。
+      responses:
+        '200':
+          description: YAML 契约；servers.url 为本房间相对地址，x-room-context 为生成时状态
+          content:
+            application/yaml: {schema: {type: string}}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/openapi.json:
+    x-relay-capability: always
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: getRoomOpenApiJson
+      responses:
+        '200':
+          description: 与 YAML 接口等价的 OpenAPI JSON 契约
+          content:
+            application/json: {schema: {type: object}}
+        default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/screen/latest.jpg:
+    x-relay-capability: snapshot
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     get:
       operationId: captureRoomScreen
@@ -94,6 +131,7 @@ paths:
         '504': {description: 本次截图超时，控制连接继续可用}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/screen/video:
+    x-relay-capability: video
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     get:
       operationId: streamRoomVideo
@@ -106,7 +144,57 @@ paths:
         '503': {description: 设备离线或轨道不可用}
         '504': {description: 4 秒内无有效首帧}
         default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/clock:
+    x-relay-capability: video-clock
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: probeRoomVideoClock
+      description: 无请求正文。返回与视频 timestampUs 同源的手机单调时钟。仅用于视频采样到绘制的延时估计，不执行动作。房间同时最多一个探测，连发间隔至少 2 秒，有待执行动作时跳过。
+      responses:
+        '200':
+          description: 使用客户端发送和接收响应的时刻，与这两个手机时刻计算偏差和误差
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instanceId, receiveTimeUs, sendTimeUs]
+                properties:
+                  instanceId: {type: string}
+                  receiveTimeUs: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 手机处理探测时的单调微秒}
+                  sendTimeUs: {type: string, pattern: '^(0|[1-9][0-9]*)$', description: 手机提交回执前的同源单调微秒}
+        '409': {description: 等待期间设备连接变化}
+        '429': {description: clock_busy，控制繁忙、已有探测或未到探测间隔}
+        '501': {description: clock_not_supported，设备未声明视频校时能力}
+        '503': {description: device_offline，设备离线}
+        '504': {description: clock_timeout，1 秒内无有效回执；控制连接继续可用}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/media/ticket:
+    x-relay-capability: media-moq
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: issueRoomMediaTicket
+      description: 无请求正文。签发 10 秒内一次性使用的 MoQT draft-22 媒体观看票据。连接同一 Hub 主机指定 UDP 端口和路径的 WebTransport，以 SETUP 中的 OUT_OF_BAND token 认证；只可订阅当前房间的音视频。
+      responses:
+        '200':
+          description: 房间绑定的临时票据；不要把票据附在连接 URL 中
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, port, path, namespace, instanceId, expiresInMs]
+                properties:
+                  ticket: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  port: {type: integer, minimum: 1, maximum: 65535}
+                  path: {type: string, enum: [/api/v1/remote-control/media/moq]}
+                  namespace: {type: string, enum: [room-media]}
+                  instanceId: {type: string}
+                  expiresInMs: {type: integer, enum: [10000]}
+        '429': {description: media_ticket_limit，未消费的票据达到上限}
+        '501': {description: media_not_supported，设备未声明可播放的音视频轨}
+        '503': {description: device_offline，设备不在线}
+        default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/screen/audio:
+    x-relay-capability: audio
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     get:
       operationId: streamRoomAudio
@@ -120,10 +208,11 @@ paths:
         '504': {description: 4 秒内无有效首包}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/actions/tap:
+    x-relay-capability: tap
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     post:
       operationId: tapRoomScreen
-      description: 使用实际看到的画面引用；设备执行并校验坐标。动作超时或结果未知时不要自动重放。
+      description: 使用实际看到的画面引用；设备执行并校验坐标。每次新动作使用独立 requestId。动作超时或结果未知时不要自动重放，先重新观察画面。
       requestBody:
         required: true
         content:
@@ -151,6 +240,60 @@ paths:
           content:
             application/json: {schema: {type: object}}
         default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/actions/swipe:
+    x-relay-capability: swipe
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: swipeRoomScreen
+      description: 使用所见画面的归一化起终点执行一次滑动，需手机声明 swipe 能力。每房间所有动作共用一个执行槽；等待上限为 durationMs 加 5 秒，结果未知不自动重放。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/FrameAction'}
+                - type: object
+                  required: [from, to]
+                  properties:
+                    from: {$ref: '#/components/schemas/Point'}
+                    to: {$ref: '#/components/schemas/Point'}
+                    durationMs: {type: integer, minimum: 50, maximum: 5000, default: 300}
+      responses:
+        '200': {$ref: '#/components/responses/ActionResult'}
+        '400': {description: 请求参数无效}
+        '409': {description: 设备实例或画面引用已变化}
+        '429': {description: 已有动作正在执行}
+        '501': {description: action_not_supported，本次设备连接未声明滑动能力}
+        '502': {description: action_outcome_unknown，不自动重放}
+        '504': {description: action_outcome_unknown，不自动重放}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/actions/global:
+    x-relay-capability: global
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: globalRoomAction
+      description: 执行返回、主屏或最近任务；无需帧引用，但必须使用当前 instanceId。等待上限 5 秒，结果未知不自动重放。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId, instanceId, action]
+              properties:
+                requestId: {type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+                instanceId: {type: string}
+                action: {type: string, enum: [BACK, HOME, RECENTS]}
+      responses:
+        '200': {$ref: '#/components/responses/ActionResult'}
+        '400': {description: 请求参数无效，仅支持 BACK、HOME、RECENTS}
+        '409': {description: 设备实例已变化}
+        '429': {description: 已有动作正在执行}
+        '501': {description: action_not_supported，本次设备连接未声明系统按键能力}
+        '502': {description: action_outcome_unknown，不自动重放}
+        '504': {description: action_outcome_unknown，不自动重放}
+        default: {$ref: '#/components/responses/Problem'}
 components:
   securitySchemes:
     hubAdmin: {type: apiKey, in: cookie, name: camera_hub_session, description: 仅可信网络可管理房间；复用 Hub 登录}
@@ -162,8 +305,12 @@ components:
       required: true
       schema: {$ref: '#/components/schemas/Id'}
   responses:
+    ActionResult:
+      description: 原样返回设备执行结果；status 为 completed 表示执行完成，仍需重新观察画面。
+      content:
+        application/json: {schema: {type: object}}
     MediaStream:
-      description: 持续二进制响应。每条记录为 4 字节大端 N 加 N 字节原包；原包为 4 字节大端 JSON 长度、JSON 元数据及 H.264 AU 或 Opus 包。连接替换或撤销时结束。
+      description: 持续二进制响应，HTTP 分块不是帧边界。每条记录为 4 字节大端 N 加 N 字节原包；原包为 4 字节大端 JSON 长度 K、K 字节 UTF-8 JSON 元数据及 H.264 Annex B AU 或 48 kHz 双声道 Opus 包。视频包最多 256 KiB，音频包最多 16 KiB。视频元数据包含 instanceId、screenEpoch、generation、timestampUs、keyFrame、codec、width、height；音频含 instanceId、generation、timestampUs、codec、sampleRate、channels。取消请求释放订阅，连接替换或撤销时结束。不可直接作为 MP4 或 video src。
       content:
         application/octet-stream: {schema: {type: string, format: binary}}
     Problem:
@@ -175,6 +322,23 @@ components:
             properties:
               code: {type: string}
   schemas:
+    Point:
+      type: object
+      required: [x, y]
+      properties:
+        x: {type: number, minimum: 0, maximum: 1}
+        y: {type: number, minimum: 0, maximum: 1}
+    FrameAction:
+      type: object
+      required: [requestId, instanceId]
+      oneOf:
+        - required: [frameId]
+        - required: [screenEpoch]
+      properties:
+        requestId: {type: string, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+        instanceId: {type: string}
+        frameId: {type: string}
+        screenEpoch: {type: string}
     Id: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
     RoomIdentity:
       type: object
@@ -186,10 +350,19 @@ components:
       allOf:
         - {$ref: '#/components/schemas/RoomIdentity'}
         - type: object
-          required: [connected, snapshotSupported, videoSupported, audioSupported]
+          required: [connected, tapSupported, swipeSupported, globalActionsSupported, snapshotSupported, videoSupported, videoClockSupported, audioSupported, mediaMoqSupported, apiBase, guideUrl, openapiUrl, authenticationRequired]
           properties:
             connected: {type: boolean}
+            tapSupported: {type: boolean, description: 本次连接是否支持点击；旧版设备默认只支持点击}
+            swipeSupported: {type: boolean, description: 本次连接是否声明单次滑动能力}
+            globalActionsSupported: {type: boolean, description: 本次连接是否声明 BACK、HOME、RECENTS 能力}
             snapshotSupported: {type: boolean, description: 设备是否在本次连接声明截图协议}
             videoSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 H.264 可靠轨}
+            videoClockSupported: {type: boolean, description: 设备是否支持与视频采样同源的校时回执}
+            mediaMoqSupported: {type: boolean, description: Hub 可为本次设备会话签发 MoQ 媒体票据；不能保证观看端 UDP 可达}
             audioSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 Opus 可靠轨}
+            apiBase: {type: string, description: 本房间 API 根路径，相对于当前 Hub HTTPS 源站}
+            guideUrl: {type: string, description: 需携带同一房间 Bearer 令牌的指南路径}
+            openapiUrl: {type: string, description: 需携带同一房间 Bearer 令牌的 OpenAPI 路径}
+            authenticationRequired: {type: boolean, enum: [true]}
             instanceId: {type: string, description: 仅在设备就绪时返回}

@@ -26,3 +26,14 @@ await Promise.all(
     }),
   ),
 );
+
+await build({
+  entryPoints: ["relay-moq.mjs"],
+  outfile: path.join(output, "generated", "relay-moq.js"),
+  bundle: true,
+  format: "esm",
+  minify: true,
+  target: "es2022",
+  legalComments: "eof",
+  banner: { js: "// Generated from web-src/relay-moq.mjs. Do not edit." },
+});

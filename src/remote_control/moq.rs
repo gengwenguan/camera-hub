@@ -47,6 +47,7 @@ pub(super) async fn listen(
 
 pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteControlService>) {
     let mut peers = JoinSet::new();
+    let mut viewers = JoinSet::new();
     loop {
         let request = tokio::select! {
             request = listener.accept() => match request {
@@ -57,7 +58,39 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
                 }
             },
             _ = peers.join_next(), if !peers.is_empty() => continue,
+            _ = viewers.join_next(), if !viewers.is_empty() => continue,
         };
+        if request.transport() == Transport::WebTransport {
+            if request.path() != viewer::ENDPOINT || request.query().is_some() {
+                request.reject(SessionError::Unauthorized);
+                continue;
+            }
+            let Some(link) = request
+                .token()
+                .filter(|token| token.kind == moq_net_v22::setup::Token::OUT_OF_BAND)
+                .and_then(|token| service.viewers.redeem(&token.value))
+            else {
+                request.reject(SessionError::Unauthorized);
+                continue;
+            };
+            let permit = link
+                .viewer_slots
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .filter(|_| viewers.len() < MAX_ROOMS * viewer::PER_ROOM);
+            let Some(permit) = permit else {
+                request.reject(SessionError::TooManyRequests);
+                continue;
+            };
+            viewers.spawn(async move {
+                let _permit = permit;
+                if let Err(error) = viewer::serve(request, link).await {
+                    tracing::debug!(%error, "remote control viewer session ended");
+                }
+            });
+            continue;
+        }
         let who = (request.transport() == Transport::Quic)
             .then(|| request.token())
             .flatten()
@@ -81,7 +114,7 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
     }
 }
 
-fn limited_origin(capacity: u64) -> origin::Producer {
+pub(super) fn limited_origin(capacity: u64) -> origin::Producer {
     let mut options = origin::Config::default();
     options.pool = cache::Pool::new(
         cache::Config::default()
@@ -147,6 +180,9 @@ struct ControlCatalog {
     commands_track: String,
     results_track: String,
     snapshot_track: Option<String>,
+    actions: Option<Vec<String>>,
+    #[serde(default)]
+    video_clock: bool,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +203,10 @@ enum Message {
         body: Value,
     },
     Snapshot(snapshot::Reply),
+    Clock {
+        #[serde(flatten)]
+        fields: Value,
+    },
     Closed,
 }
 
@@ -174,6 +214,8 @@ struct DeviceTracks {
     _publication: origin::Route,
     device: broadcast::Consumer,
     snapshot_supported: bool,
+    clock_supported: bool,
+    actions: ActionCapabilities,
     media: media::Capabilities,
     control_id: String,
     instance: String,
@@ -226,11 +268,14 @@ async fn prepare(
         bail!("expected device ready");
     };
     ensure!(valid_instance(&instance_id), "invalid device instance");
+    let media = media::Capabilities::from_catalog(timescale, &tracks, device_namespace);
     Ok(DeviceTracks {
         _publication: publication,
         device,
         snapshot_supported: control.snapshot_track.as_deref() == Some(snapshot::TRACK),
-        media: media::Capabilities::from_catalog(timescale, &tracks, device_namespace),
+        actions: ActionCapabilities::from_catalog(control.actions.as_deref()),
+        clock_supported: control.video_clock && media.video,
+        media,
         control_id: control.control_session_id,
         instance: instance_id,
         commands: command_track,
@@ -289,6 +334,8 @@ async fn device_loop(
         }
     };
     let (calls, mut inbox) = mpsc::channel(1);
+    let action_slot = Arc::new(Semaphore::new(1));
+    let (probes, mut probe_requests) = mpsc::channel::<clock::Request>(1);
     let (pictures, mut picture_requests) = mpsc::channel::<snapshot::Request>(1);
     let (close, mut closing) = watch::channel(false);
     let (consumed, mut progress) = watch::channel(None);
@@ -296,10 +343,16 @@ async fn device_loop(
         who,
         Arc::new(Link {
             instance: device.instance.clone(),
+            actions: device.actions.clone(),
             close,
-            slot: Arc::new(Semaphore::new(1)),
+            slot: action_slot.clone(),
             calls,
+            clock: device.clock_supported.then(|| clock::Probes {
+                requests: probes,
+                slot: Semaphore::new(1),
+            }),
             media: media::Media::new(device.device.clone(), device.media, consumed),
+            viewer_slots: Arc::new(Semaphore::new(viewer::PER_ROOM)),
             snapshots: device.snapshot_supported.then(|| snapshot::Snapshots {
                 device: device.device.clone(),
                 requests: pictures,
@@ -312,6 +365,8 @@ async fn device_loop(
     let mut seq = 1;
     let mut pending: Option<Call> = None;
     let mut picture: Option<(u64, snapshot::Request)> = None;
+    let mut probe: Option<(u64, clock::Request)> = None;
+    let mut last_probe: Option<Instant> = None;
     let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     for result_seq in 1.. {
@@ -362,6 +417,27 @@ async fn device_loop(
                     seq += 1;
                     heartbeat.reset();
                 }
+                request = probe_requests.recv(), if device.clock_supported => {
+                    let Some(reply) = request else { return Ok(SessionError::Cancel.into()) };
+                    if reply.is_closed() { continue; }
+                    if pending.is_some() || action_slot.available_permits() == 0
+                        || last_probe.is_some_and(|sent| sent.elapsed() < clock::INTERVAL)
+                    {
+                        let _ = reply.send(Err(clock::SKIPPED));
+                        continue;
+                    }
+                    let sent = service.while_current(who, || write_command(
+                        &mut device.commands, seq, &device.instance, &device.control_id, Command::Clock
+                    ));
+                    let Some(sent) = sent else { return Ok(SessionError::Cancel.into()) };
+                    sent?;
+                    // After HTTP timeout, a new probe may replace the closed
+                    // sender. A late sample can never match its distinct seq.
+                    probe = Some((seq, reply));
+                    last_probe = Some(Instant::now());
+                    seq += 1;
+                    heartbeat.reset();
+                }
                 changed = progress.changed(), if device.media.video => {
                     if changed.is_err() { return Ok(SessionError::Cancel.into()) }
                     let pts = *progress.borrow_and_update();
@@ -403,6 +479,14 @@ async fn device_loop(
                     service.while_current(who, || reply.send(result));
                 }
             }
+            Message::Clock { fields } => {
+                if let Some((key, _)) = probe.as_ref()
+                    && let Some(sample) = clock::Sample::from_reply(&fields, *key, &device.instance)
+                {
+                    let (_, reply) = probe.take().unwrap();
+                    service.while_current(who, || reply.send(Ok(sample)));
+                }
+            }
             Message::Closed => return Ok(SessionError::Cancel.into()),
             Message::Ready { .. } => bail!("duplicate device ready"),
         }
@@ -418,6 +502,7 @@ async fn wait_pending(pending: &Option<Call>) {
 
 enum Command<'a> {
     Ping,
+    Clock,
     Snapshot,
     Action(&'a Call),
     VideoConsumed(u64),
@@ -435,6 +520,10 @@ fn write_command(
     });
     match command {
         Command::Ping => (),
+        Command::Clock => {
+            envelope["type"] = "clock".into();
+            envelope["id"] = seq.to_string().into();
+        }
         Command::Snapshot => envelope["type"] = "snapshot".into(),
         Command::VideoConsumed(pts) => {
             envelope["type"] = "videoConsumed".into();
@@ -442,7 +531,7 @@ fn write_command(
         }
         Command::Action(call) => {
             envelope["type"] = "action".into();
-            envelope["path"] = TAP_PATH.into();
+            envelope["path"] = call.path.into();
             envelope["requestId"] = json!(call.request_id);
             envelope["body"] = json!(call.body);
         }

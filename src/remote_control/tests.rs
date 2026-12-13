@@ -11,6 +11,12 @@ use std::time::Duration;
 
 #[path = "media_tests.rs"]
 mod media_tests;
+#[path = "guide_tests.rs"]
+mod guide_tests;
+#[path = "action_tests.rs"]
+mod action_tests;
+#[path = "clock_tests.rs"]
+mod clock_tests;
 
 const ROOMS: &str = "/api/v1/remote-control/rooms";
 const WAIT: Duration = Duration::from_secs(4);
@@ -291,6 +297,31 @@ impl Phone {
         supported: bool,
         tracks: Vec<Value>,
     ) -> Self {
+        Self::with_actions(hub, room, control, token, supported, tracks, None).await
+    }
+
+    async fn with_actions(
+        hub: &Hub,
+        room: &str,
+        control: &str,
+        token: &str,
+        supported: bool,
+        tracks: Vec<Value>,
+        actions: Option<Vec<&str>>,
+    ) -> Self {
+        let capabilities = actions.map_or_else(|| json!({}), |actions| json!({"actions": actions}));
+        Self::with_capabilities(hub, room, control, token, supported, tracks, capabilities).await
+    }
+
+    async fn with_capabilities(
+        hub: &Hub,
+        room: &str,
+        control: &str,
+        token: &str,
+        supported: bool,
+        tracks: Vec<Value>,
+        capabilities: Value,
+    ) -> Self {
         // Like the phone, retain recent result groups long enough for an ordered
         // reader to FETCH a group overtaken by another QUIC stream.
         let mut config = origin::Config::default();
@@ -321,6 +352,8 @@ impl Phone {
                 "controlSessionId": control, "commandsNamespace": commands_namespace,
                 "commandsTrack": "commands", "resultsTrack": "results",
         }});
+        catalog_body["control"].as_object_mut().unwrap()
+            .extend(capabilities.as_object().unwrap().clone());
         if !tracks.is_empty() {
             catalog_body["timescale"] = 1_000_000.into();
             catalog_body["tracks"] = tracks.into();
