@@ -71,7 +71,7 @@
             <p class="hint" id="credentialHint">填写控制端令牌，或打开手机提供的完整控制链接。</p>
             <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
             <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="https">HTTPS</option><option value="moq" disabled>MoQ（实验）</option></select></label>
-            <p class="hint">MoQ 无法播放时自动回退 HTTPS，控制和截图仍走 HTTPS。</p>
+            <p class="hint">MoQ 无法播放时自动回退 HTTPS。此选项只影响音视频。</p>
             <div class="setting-row"><span>播放声音</span><button id="sound" class="secondary-button" type="button" disabled aria-pressed="false">开启声音</button></div>
             <p id="audioStatus" class="hint"></p>
             <div class="quick-actions">
@@ -101,7 +101,7 @@
             <button id="copyAiAccess" class="secondary-button" type="button" disabled>复制 AI 接入信息</button>
             <p id="aiAccessStatus" class="hint" role="status">接入信息包含本房间控制令牌，只交给获授权的 AI 或使用者。</p>
             <p>点击远程画面即可点按手机。视频持续更新；截图可手动刷新，点击操作完成后也会刷新。</p>
-            <p>支持点击、滑动及底部的返回、主屏、最近任务。兼容设备在视频模式下可持续拖动；其他情况在松手后执行滑动。长按和多指手势暂不支持。</p>
+            <p>支持单指点击、长按、滑动及底部的返回、主屏、最近任务。视频模式下，控制通道就绪时可边按边操作；否则在松手后执行滑动或长按。</p>
             <p>「专注」隐藏工具栏，让画面等比放大；「显示控制」恢复工具栏。手机横屏观看会自动进入专注模式。</p>
             <p>视频需要支持 WebCodecs 的 HTTPS 浏览器，不支持时使用截图。声音需 Android 10+ 被控手机允许采集应用播放声音。</p>
             <p>离开页面或进入后台会释放连接。回来后在「更多 → 设置」中重新连接。完整控制链接含访问凭据，请仅分享给使用者。</p>

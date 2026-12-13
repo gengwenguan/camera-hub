@@ -270,7 +270,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     post:
       operationId: swipeRoomScreen
-      description: 使用所见画面的归一化起终点执行一次滑动，需手机声明 swipe 能力。每房间所有动作共用一个执行槽；等待上限为 durationMs 加 5 秒，结果未知不自动重放。
+      description: 使用所见画面的归一化起终点执行一次手势，需手机声明 swipe 能力。起终点相同会在原地按住指定时长。每房间所有动作共用一个执行槽；等待上限为 durationMs 加 5 秒，结果未知不自动重放。
       requestBody:
         required: true
         content:

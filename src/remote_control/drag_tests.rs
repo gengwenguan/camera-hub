@@ -265,9 +265,27 @@ async fn browser_drags_before_lift_over_webtransport() {
             .spawn()
             .unwrap();
     let work = async {
+        // A stationary long press sends START without waiting for a move or lift.
+        let held = next_action(&mut commands).await;
+        assert_eq!(held["body"]["phase"], "start");
+        assert!((0.28..0.32).contains(&held["body"]["point"]["x"].as_f64().unwrap()));
+        reply(&mut phone, 1, &held);
+        let during_hold = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(450), received.recv())
+                .await
+                .is_err(),
+            "stationary jitter should not produce a move"
+        );
+        let release = next_action(&mut commands).await;
+        assert!(during_hold.elapsed() >= Duration::from_millis(650));
+        assert_eq!(release["body"]["phase"], "end");
+        assert_eq!(release["body"]["dragId"], held["body"]["dragId"]);
+        reply(&mut phone, 2, &release);
+
         let start = next_action(&mut commands).await;
         assert_eq!(start["body"]["phase"], "start");
-        reply(&mut phone, 1, &start);
+        reply(&mut phone, 3, &start);
         // The browser pauses with the pointer down before issuing the final boundary.
         let movement = tokio::time::timeout(WAIT, async {
             loop {
@@ -284,17 +302,17 @@ async fn browser_drags_before_lift_over_webtransport() {
         let final_point = next_action(&mut commands).await;
         assert_eq!(final_point["body"]["phase"], "move");
         assert!(final_point["body"]["point"]["x"].as_f64().unwrap() > 0.7);
-        reply(&mut phone, 2, &final_point);
+        reply(&mut phone, 4, &final_point);
         let end = next_action(&mut commands).await;
         assert_eq!(end["body"]["phase"], "end");
-        reply(&mut phone, 3, &end);
+        reply(&mut phone, 5, &end);
         let start = next_action(&mut commands).await;
         assert_eq!(start["body"]["phase"], "start");
-        reply(&mut phone, 4, &start);
+        reply(&mut phone, 6, &start);
         let cancel = next_action(&mut commands).await;
         assert_eq!(cancel["body"]["phase"], "end");
         assert_eq!(cancel["body"]["dragId"], start["body"]["dragId"]);
-        reply(&mut phone, 5, &cancel);
+        reply(&mut phone, 7, &cancel);
     };
     tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(work, async {

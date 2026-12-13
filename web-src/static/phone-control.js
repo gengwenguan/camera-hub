@@ -29,6 +29,7 @@ if (shared) {
 }
 const supportedVideo = isSecureContext && typeof VideoDecoder === "function";
 const supportedMoq = isSecureContext && typeof WebTransport === "function";
+const MOVE_THRESHOLD = 10, LONG_PRESS_MS = 500;
 if (!supportedVideo) {
     $("mode").value = "snapshot";
     $("mode").options[0].disabled = true;
@@ -56,10 +57,10 @@ function updateActions() {
             ? "请升级手机 App 以支持此操作" : s.actionBusy ? "正在执行动作" : "";
     }
     $("gestureHint").textContent = s?.drag?.ready() && $("mode").value === "video"
-        ? "拖动时手机会随手指移动，松手结束。"
+        ? "可点击、长按或持续拖动，松手时释放。"
         : s?.capabilities && !s.capabilities.swipeSupported
         ? "当前手机仅支持点击，请升级手机 App 后使用滑动。"
-        : "点击或滑动画面可操作，滑动在松手后执行。按钮按手机能力启用。";
+        : "可点击或滑动；按住不动后松手，可在手机上执行长按。";
 }
 function setFocusMode(enabled, automatic = false) {
     cancelPointer();
@@ -515,6 +516,7 @@ async function setMode(s) {
     s.modeEpoch = (s.modeEpoch || 0) + 1;
     stopVideo(s);
     clearPicture(s);
+    updateActions();
     resetMetrics(s);
     $("refresh").disabled = $("mode").value !== "snapshot";
     feedback("");
@@ -600,6 +602,12 @@ function picturePoint(rect, rotation, x, y) {
     return point && (rotation === 90 ? { x: point.y, y: 1 - point.x } : point);
 }
 
+function samePictureLayout(start) {
+    const rect = canvas.getBoundingClientRect();
+    return start.rotation === viewRotation &&
+        ["left", "top", "width", "height"].every(key => Math.abs(rect[key] - start.rect[key]) <= 1);
+}
+
 async function sendAction(s, name, fields, label) {
     if (!current(s) || s.actionBusy) return;
     cancelPointer();
@@ -635,26 +643,29 @@ canvas.addEventListener("pointerdown", e => {
     pointer = e.button === 0 && !panel.open && picture && !s.actionBusy
         ? { id: e.pointerId, x: e.clientX, y: e.clientY, at: performance.now(), moved: false,
             session: s, picture, rect: canvas.getBoundingClientRect(), rotation: viewRotation } : null;
-    if (pointer) canvas.setPointerCapture(e.pointerId);
+    if (!pointer) return;
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    const drag = s.drag;
+    if (drag?.ready() && $("mode").value === "video" && performance.now() - s.lastFrame <= 1000) {
+        const point = picturePoint(pointer.rect, pointer.rotation, pointer.x, pointer.y);
+        // Android decides whether this contact is a tap, a long press or a drag.
+        if (point && drag.start(point, picture.screenEpoch)) pointer.drag = drag;
+    }
 });
 canvas.addEventListener("pointermove", e => {
     const start = pointer;
     if (!start || start.id !== e.pointerId) return;
-    if (Math.hypot(start.x - e.clientX, start.y - e.clientY) > 10) start.moved = true;
+    if (Math.hypot(start.x - e.clientX, start.y - e.clientY) > MOVE_THRESHOLD) start.moved = true;
     if (!start.moved) return;
     const s = start.session;
-    if (!start.drag && s.drag?.ready() && $("mode").value === "video" &&
-        performance.now() - s.lastFrame <= 1000 &&
-        s.picture?.screenEpoch === start.picture.screenEpoch) {
-        const from = picturePoint(start.rect, start.rotation, start.x, start.y);
-        // A gesture may only switch to continuous mode once, before any swipe is sent.
-        if (from && s.drag.start(from, start.picture.screenEpoch)) start.drag = s.drag;
-    }
     if (start.drag) {
         start.nextPoint = dragPoint(start, e);
         if (!start.moveRaf) start.moveRaf = requestAnimationFrame(() => {
             start.moveRaf = null;
-            if (pointer === start && performance.now() - s.lastFrame <= 1000) {
+            if (pointer !== start) return;
+            if (!samePictureLayout(start)) cancelPointer();
+            else if (performance.now() - s.lastFrame <= 1000) {
                 start.drag.move(start.nextPoint);
             }
         });
@@ -668,34 +679,40 @@ function dragPoint(start, e) {
 }
 canvas.addEventListener("pointercancel", e => { if (pointer?.id === e.pointerId) cancelPointer(); });
 canvas.addEventListener("lostpointercapture", e => { if (pointer?.id === e.pointerId) cancelPointer(); });
+canvas.addEventListener("contextmenu", e => e.preventDefault());
 canvas.addEventListener("pointerup", e => {
     const start = pointer;
     if (!start || start.id !== e.pointerId) return;
     pointer = null;
+    const s = start.session, picture = start.picture, elapsed = performance.now() - start.at;
+    const distance = Math.hypot(start.x - e.clientX, start.y - e.clientY);
     if (start.drag) {
         cancelAnimationFrame(start.moveRaf);
-        const s = start.session;
-        const point = current(s) && performance.now() - s.lastFrame <= 1000 ? dragPoint(start, e) : null;
+        // A stationary contact only needs a reliable release, with no final movement.
+        const point = (start.moved || distance > MOVE_THRESHOLD) &&
+            current(s) && samePictureLayout(start) && performance.now() - s.lastFrame <= 1000
+            ? dragPoint(start, e) : null;
         start.drag.end(point);
         return;
     }
-    const s = start.session, picture = start.picture, elapsed = performance.now() - start.at;
     if (!current(s) || !s.picture || s.actionBusy || panel.open ||
         s.picture.screenEpoch !== picture.screenEpoch) return;
-    const rect = canvas.getBoundingClientRect();
-    if (["left", "top", "width", "height"].some(key => Math.abs(rect[key] - start.rect[key]) > 1)) return;
+    if (!samePictureLayout(start)) return;
     const from = picturePoint(start.rect, start.rotation, start.x, start.y);
     const to = picturePoint(start.rect, start.rotation, e.clientX, e.clientY);
     if (!from || !to) return;
     if (performance.now() - picture.drawnAt > 5000) { feedback("画面已过期，请先刷新再操作。", true); return; }
-    const distance = Math.hypot(start.x - e.clientX, start.y - e.clientY);
     const reference = picture.frameId ? { frameId: picture.frameId } : { screenEpoch: picture.screenEpoch };
-    if (start.moved || distance > 10) {
-        if (distance <= 10) return; // A gesture that returns to its origin is never a tap.
+    if (start.moved || distance > MOVE_THRESHOLD) {
+        if (distance <= MOVE_THRESHOLD) return; // A gesture that returns to its origin is never a tap.
         if (!s.capabilities.swipeSupported) { feedback(errors.action_not_supported, true); return; }
         void sendAction(s, "swipe", { ...reference, from, to,
             durationMs: Math.round(Math.max(80, Math.min(400, elapsed))) }, "滑动");
-    } else if (elapsed <= 700 && s.capabilities.tapSupported !== false) {
+    } else if (elapsed >= LONG_PRESS_MS) {
+        if (!s.capabilities.swipeSupported) { feedback(errors.action_not_supported, true); return; }
+        void sendAction(s, "swipe", { ...reference, from, to: from,
+            durationMs: Math.round(Math.min(5000, elapsed)) }, "长按");
+    } else if (s.capabilities.tapSupported !== false) {
         void sendAction(s, "tap", { ...reference, point: to }, "点击");
     }
 });
@@ -814,6 +831,7 @@ document.addEventListener("fullscreenchange", () => {
     updateViewport();
 });
 addEventListener("resize", updateViewport);
+addEventListener("blur", cancelPointer);
 visualViewport?.addEventListener("resize", updateViewport);
 viewportOrientation.addEventListener("change", updateViewport);
 new ResizeObserver(fitScreen).observe($("screenStage"));

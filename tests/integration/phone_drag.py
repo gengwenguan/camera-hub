@@ -55,7 +55,7 @@ def main():
             expect(canvas).to_be_visible(timeout=6000)
             try:
                 page.wait_for_function(
-                    "document.querySelector('#gestureHint').textContent === '拖动时手机会随手指移动，松手结束。'",
+                    "document.querySelector('#gestureHint').textContent === '可点击、长按或持续拖动，松手时释放。'",
                     timeout=5500,
                 )
             except Exception as exc:
@@ -65,6 +65,13 @@ def main():
             y = bounds["y"] + bounds["height"] * .4
             def x(f):
                 return bounds["x"] + bounds["width"] * f
+
+            page.mouse.move(x(.3), y)
+            page.mouse.down()
+            page.mouse.move(x(.3) + 3, y)
+            page.wait_for_timeout(820)
+            page.mouse.up()
+            page.wait_for_timeout(200)
 
             page.mouse.move(x(.15), y)
             page.mouse.down()
@@ -76,7 +83,6 @@ def main():
 
             page.mouse.move(x(.15), y)
             page.mouse.down()
-            page.mouse.move(x(.55), y, steps=8)
             page.wait_for_timeout(150)
             page.close()
             assert not browser_errors, browser_errors

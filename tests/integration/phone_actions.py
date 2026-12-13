@@ -128,6 +128,26 @@ def run(output):
             gesture([(.4, .4), (.8, .4), (.4, .4)])
             page.wait_for_timeout(80)
             assert len(calls) == count, "returning swipe became a tap"
+            box = page.locator("#screen").bounding_box()
+            point = (box["x"] + .3 * box["width"], box["y"] + .4 * box["height"])
+            page.mouse.move(*point)
+            page.mouse.down()
+            page.mouse.move(point[0] + 3, point[1])
+            page.wait_for_timeout(770)
+            assert len(calls) == count, "fallback long press fired before release"
+            page.mouse.up()
+            if legacy:
+                expect(page.locator("#action")).to_have_text("当前手机未提供此操作，请升级手机 App 后重新连接。")
+                assert len(calls) == count
+            else:
+                count += 1
+                expect(page.locator("#action")).to_have_text("长按已完成")
+                assert len(calls) == count and calls[-1]["path"] == "swipe"
+                press = calls[-1]["body"]
+                assert press["from"] == press["to"]
+                assert all(abs(press["from"][key] - value) < .015 for key, value in expected.items())
+                assert 750 <= press["durationMs"] <= 1500
+                assert press["frameId"] == "fixture-frame"
             if not legacy:
                 if mobile:
                     page.locator("#restoreControls").click()
