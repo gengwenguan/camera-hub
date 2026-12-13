@@ -135,6 +135,7 @@ async fn offline_discovery_is_room_scoped_and_independent_of_forwarded_host() {
             "tapSupported":false, "swipeSupported":false, "globalActionsSupported":false,
             "videoClockSupported":false,
             "mediaMoqSupported":false,
+            "dragDatagramSupported":false,
             "snapshotSupported":false, "videoSupported":false, "audioSupported":false,
             "apiBase":base, "guideUrl":format!("{base}/guide"),
             "openapiUrl":format!("{base}/openapi.yaml"), "authenticationRequired":true

@@ -1,4 +1,5 @@
 mod clock;
+mod drag;
 mod guide;
 mod media;
 mod moq;
@@ -109,6 +110,8 @@ struct Link {
     snapshots: Option<snapshot::Snapshots>,
     media: media::Media,
     viewer_slots: Arc<Semaphore>,
+    control_slots: Arc<Semaphore>,
+    drag: Option<drag::Device>,
 }
 
 struct Call {
@@ -117,7 +120,7 @@ struct Call {
     body: Value,
     deadline: Instant,
     reply: oneshot::Sender<Result<DeviceReply, ApiError>>,
-    _slot: OwnedSemaphorePermit,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 struct DeviceReply {
@@ -172,6 +175,7 @@ struct RoomStatus<'a> {
     global_actions_supported: bool,
     video_clock_supported: bool,
     media_moq_supported: bool,
+    drag_datagram_supported: bool,
     snapshot_supported: bool,
     video_supported: bool,
     audio_supported: bool,
@@ -197,6 +201,7 @@ impl Room {
             media_moq_supported: self.link.as_ref().is_some_and(|link| {
                 link.media.has(media::Kind::Video) || link.media.has(media::Kind::Audio)
             }),
+            drag_datagram_supported: self.link.as_ref().is_some_and(|link| link.drag.is_some()),
             snapshot_supported: self
                 .link
                 .as_ref()
@@ -263,6 +268,10 @@ impl RemoteControlService {
             .route(
                 "/api/v1/remote-control/rooms/{room}/media/ticket",
                 post(viewer::issue),
+            )
+            .route(
+                "/api/v1/remote-control/rooms/{room}/control/ticket",
+                post(drag::issue),
             )
             .route(
                 "/api/v1/remote-control/rooms/{room}/clock",
@@ -620,7 +629,7 @@ async fn action(
                 body,
                 deadline,
                 reply,
-                _slot: slot,
+                _slot: Some(slot),
             })
             .map_err(|_| OFFLINE)?;
     }

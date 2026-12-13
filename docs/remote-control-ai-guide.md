@@ -104,6 +104,9 @@ curl --fail-with-body -X POST -H "Authorization: Bearer $ROOM_TOKEN" \
 不能作为普通 MP4 或直接放入 `<video src>`；AI 的基础操作循环优先使用截图。
 `videoClockSupported` 为 true 时，`POST /clock` 可用于估算视频采样到绘制的延时；
 截图和动作不依赖此接口。探测忙、超时或未校准时仍可继续控制，无需立即重试。
+
+`dragDatagramSupported` 是网页持续拖动能力，`/control/ticket` 只供该交互通道使用。
+自动化客户端仍用本指南的 HTTPS 点击和单次滑动接口。
 Hub 也可为支持视频或音频的房间签发短时 WebTransport 观看票据。只用普通 HTTP
 工具的客户端继续使用 `/screen/video`、`/screen/audio`，无需调用票据接口。
 

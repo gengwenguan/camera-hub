@@ -1,8 +1,8 @@
 use super::*;
 use anyhow::bail;
 use moq_net_v22::{
-    Prefix, Prefixes, Session, SessionError, Timestamp, broadcast, cache, frame, origin, session,
-    track,
+    Prefix, Prefixes, Session, SessionError, Timestamp, broadcast, cache, datagram, frame, origin,
+    session, track,
 };
 use moq_tokio_v22::{Transport, server, tls};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -48,6 +48,7 @@ pub(super) async fn listen(
 pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteControlService>) {
     let mut peers = JoinSet::new();
     let mut viewers = JoinSet::new();
+    let mut controllers = JoinSet::new();
     loop {
         let request = tokio::select! {
             request = listener.accept() => match request {
@@ -59,33 +60,44 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
             },
             _ = peers.join_next(), if !peers.is_empty() => continue,
             _ = viewers.join_next(), if !viewers.is_empty() => continue,
+            _ = controllers.join_next(), if !controllers.is_empty() => continue,
         };
         if request.transport() == Transport::WebTransport {
-            if request.path() != viewer::ENDPOINT || request.query().is_some() {
+            let control = request.path() == drag::ENDPOINT;
+            if (!control && request.path() != viewer::ENDPOINT) || request.query().is_some() {
                 request.reject(SessionError::Unauthorized);
                 continue;
             }
             let Some(link) = request
                 .token()
                 .filter(|token| token.kind == moq_net_v22::setup::Token::OUT_OF_BAND)
-                .and_then(|token| service.viewers.redeem(&token.value))
+                .and_then(|token| service.viewers.redeem(&token.value, control))
             else {
                 request.reject(SessionError::Unauthorized);
                 continue;
             };
-            let permit = link
-                .viewer_slots
+            let (slots, sessions) = if control {
+                (&link.control_slots, &mut controllers)
+            } else {
+                (&link.viewer_slots, &mut viewers)
+            };
+            let permit = slots
                 .clone()
                 .try_acquire_owned()
                 .ok()
-                .filter(|_| viewers.len() < MAX_ROOMS * viewer::PER_ROOM);
+                .filter(|_| sessions.len() < MAX_ROOMS * viewer::PER_ROOM);
             let Some(permit) = permit else {
                 request.reject(SessionError::TooManyRequests);
                 continue;
             };
-            viewers.spawn(async move {
+            sessions.spawn(async move {
                 let _permit = permit;
-                if let Err(error) = viewer::serve(request, link).await {
+                let result = if control {
+                    drag::serve(request, link).await
+                } else {
+                    viewer::serve(request, link).await
+                };
+                if let Err(error) = result {
                     tracing::debug!(%error, "remote control viewer session ended");
                 }
             });
@@ -183,6 +195,9 @@ struct ControlCatalog {
     actions: Option<Vec<String>>,
     #[serde(default)]
     video_clock: bool,
+    drag_move_track: Option<String>,
+    #[serde(default)]
+    drag_move_action_anchor: bool,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +218,10 @@ enum Message {
         body: Value,
     },
     Snapshot(snapshot::Reply),
+    DragError {
+        instance_id: String,
+        drag_id: String,
+    },
     Clock {
         #[serde(flatten)]
         fields: Value,
@@ -220,6 +239,7 @@ struct DeviceTracks {
     control_id: String,
     instance: String,
     commands: track::Producer,
+    moves: Option<datagram::Producer>,
     results: track::Ordered,
 }
 
@@ -231,7 +251,7 @@ async fn prepare(
 ) -> Result<DeviceTracks> {
     let mut route = incoming.consume().follow(device_namespace, None)?;
     let device = route.available().await?.context("device route closed")?;
-    let mut catalog = subscribe(&device, CATALOG).await?;
+    let mut catalog = subscribe(&device, CATALOG, 0).await?;
     let Catalog {
         control,
         timescale,
@@ -258,7 +278,17 @@ async fn prepare(
                 .with_max_age(SETUP_TIMEOUT),
         )
         .context("create commands track")?;
-    let mut results = subscribe(&device, RESULTS).await?;
+    let moves = if control.drag_move_track.as_deref() == Some(drag::MOVES)
+        && control.drag_move_action_anchor
+        && control.actions.as_ref().is_some_and(|a| a.iter().any(|a| a == "drag"))
+    {
+        Some(publication.broadcast().create_datagrams(
+            drag::MOVES, datagram::Info::default().with_priority(32),
+        ).context("create device drag track")?)
+    } else {
+        None
+    };
+    let mut results = subscribe(&device, RESULTS, 0).await?;
     // No action can reach this session yet, so the first result must be ready at group zero.
     let Message::Ready {
         version: 1,
@@ -279,15 +309,18 @@ async fn prepare(
         control_id: control.control_session_id,
         instance: instance_id,
         commands: command_track,
+        moves,
         results,
     })
 }
 
-async fn subscribe(device: &broadcast::Consumer, name: &str) -> Result<track::Ordered> {
+pub(super) async fn subscribe(
+    device: &broadcast::Consumer, name: &str, start: u64,
+) -> Result<track::Ordered> {
     let subscriber = device
         .track(name)?
         .subscribe(
-            track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))
+            track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(start))
                 .with_order(track::Order::Ascending)
                 .with_priority(32)]),
         )
@@ -295,7 +328,7 @@ async fn subscribe(device: &broadcast::Consumer, name: &str) -> Result<track::Or
     Ok(subscriber.ordered())
 }
 
-async fn read_json<T: for<'de> Deserialize<'de>>(
+pub(super) async fn read_json<T: for<'de> Deserialize<'de>>(
     track: &mut track::Ordered,
     seq: Option<u64>,
 ) -> Result<T> {
@@ -339,6 +372,8 @@ async fn device_loop(
     let (pictures, mut picture_requests) = mpsc::channel::<snapshot::Request>(1);
     let (close, mut closing) = watch::channel(false);
     let (consumed, mut progress) = watch::channel(None);
+    let (moves, mut latest_move) = watch::channel::<Option<drag::Move>>(None);
+    let (failed_drag, errors) = watch::channel(None);
     if !service.activate(
         who,
         Arc::new(Link {
@@ -353,6 +388,8 @@ async fn device_loop(
             }),
             media: media::Media::new(device.device.clone(), device.media, consumed),
             viewer_slots: Arc::new(Semaphore::new(viewer::PER_ROOM)),
+            control_slots: Arc::new(Semaphore::new(viewer::PER_ROOM)),
+            drag: device.moves.is_some().then_some(drag::Device { moves, errors }),
             snapshots: device.snapshot_supported.then(|| snapshot::Snapshots {
                 device: device.device.clone(),
                 requests: pictures,
@@ -363,6 +400,8 @@ async fn device_loop(
         return Ok(SessionError::Cancel.into());
     }
     let mut seq = 1;
+    let mut drag_anchor = None;
+    let mut move_seq = 0;
     let mut pending: Option<Call> = None;
     let mut picture: Option<(u64, snapshot::Request)> = None;
     let mut probe: Option<(u64, clock::Request)> = None;
@@ -399,9 +438,31 @@ async fn device_loop(
                         return Ok(SessionError::Cancel.into());
                     };
                     sent?;
+                    drag_anchor = if call.path == drag::PATH && call.body["phase"] == "start" {
+                        call.body["dragId"].as_str().map(|id| (id.to_owned(), seq))
+                    } else {
+                        None
+                    };
                     pending = Some(call);
                     seq += 1;
                     heartbeat.reset();
+                }
+                changed = latest_move.changed(), if device.moves.is_some() => {
+                    if changed.is_err() { return Ok(SessionError::Cancel.into()) }
+                    let movement = latest_move.borrow_and_update().clone();
+                    if let (Some(m), Some((id, anchor)), Some(track)) =
+                        (movement, &drag_anchor, device.moves.as_mut())
+                        && m.body["dragId"].as_str() == Some(id.as_str())
+                        && m.at.elapsed() <= drag::MOVE_MAX_AGE
+                    {
+                        let payload = serde_json::to_vec(&json!({
+                            "afterCommandSeq": anchor, "body": m.body,
+                        }))?;
+                        if payload.len() <= 1000 {
+                            move_seq += 1;
+                            track.write(datagram::Datagram::new(Timestamp::unscaled(move_seq), payload))?;
+                        }
+                    }
                 }
                 request = picture_requests.recv(), if device.snapshot_supported => {
                     let Some(reply) = request else { return Ok(SessionError::Cancel.into()) };
@@ -477,6 +538,11 @@ async fn device_loop(
             Message::Snapshot(result) => {
                 if let Some((_, reply)) = picture.take_if(|(key, _)| *key == result.seq) {
                     service.while_current(who, || reply.send(result));
+                }
+            }
+            Message::DragError { instance_id, drag_id } => {
+                if instance_id == device.instance && valid_instance(&drag_id) {
+                    failed_drag.send_replace(Some(drag_id));
                 }
             }
             Message::Clock { fields } => {

@@ -50,17 +50,21 @@ export CAMERA_HUB_REMOTE_CONTROL_BIND='[::]:4443'
 「状态」同时显示校时误差；截图、旧设备、没有有效校准或画面停顿时显示「—」。
 0.6.7 可在「更多 → 设置 → 音视频传输」选择「MoQ（实验）」。默认 HTTPS；
 MoQ 建连、首包或后续媒体超时会回退该轨的 HTTPS，状态页显示各轨实际传输方式。
+0.6.8 在 MoQ 视频短暂换组时保留上一帧，等新关键帧绘制后再恢复画面点击和滑动。
+0.6.9 与支持该能力的手机端配合，可在视频模式使用单指持续拖动。
 
 - 支持 WebCodecs 的 HTTPS 浏览器默认播放 H.264 视频；也可切换到「截图」并手动刷新。
-- 点击或滑动画面使用手势开始时所见画面的实例和帧引用；滑动在松手后发送起终点，
-  自动反向映射显示旋转，时长限制在 80–400 ms。截图模式动作完成后重新取图。
-  取消、多指、布局变化和回到原点的滑动不会转换成点击；不支持连续拖动或键盘输入。
+- 点击或滑动画面使用手势开始时所见画面的实例和帧引用，自动反向映射显示旋转。
+  手机支持且网页控制通道就绪时，视频模式支持单指持续拖动。旧设备、控制通道不可用和
+  截图模式仍在松手后发送起终点（时长 80–400 ms）；截图模式动作完成后重新取图。
+  取消和布局变化会结束正在进行的拖动。
 - 设备声明音频能力时可点「开启声音」，经独立 HTTPS 流播放 Opus。MI6 / Android 9
   不支持应用播放声音采集，因此声音按钮不可用。真实 Android 10+ 音频需另行验证。
 - 切换画面模式取消旧视频流；断开、关闭或页面进入后台会释放视频与音频订阅。
   回到页面后需重新连接。失败的动作不会自动重发。
 
-页面不直接连接手机地址。浏览器用 HTTPS 访问 Hub 的控制、截图与校时接口，
+页面不直接连接手机地址。浏览器用 HTTPS 访问 Hub 的按钮、点击、普通滑动、截图与校时接口；
+持续拖动另用 WebTransport，不受音视频传输选项影响。
 音视频默认经 HTTPS，也可选 MoQ/WebTransport；手机到 Hub 始终沿用主动建立的 MoQT 连接。
 播放器按到达顺序即时播放，不提供精确音画同步。
 
@@ -82,6 +86,7 @@ MoQ 建连、首包或后续媒体超时会回退该轨的 HTTPS，状态页显�
 | `GET /rooms/{roomId}/screen/latest.jpg` | 房间控制端 | 按需获取一张 JPEG；`X-Frame-Metadata` 中的 `instanceId`、`frameId` 和 `screenEpoch` 都属于响应正文中的这张图 |
 | `POST /rooms/{roomId}/actions/tap` | 房间控制端 | 转发点击，返回设备的 HTTP 状态码与 JSON 结果 |
 | `POST /rooms/{roomId}/actions/swipe` | 房间控制端 | 归一化起终点、帧引用及 50–5000 ms 时长；设备校验并执行 |
+| `POST /rooms/{roomId}/control/ticket` | 房间控制端 | 签发仅用于持续拖动的 WebTransport 票据 |
 | `POST /rooms/{roomId}/actions/global` | 房间控制端 | 当前实例的 BACK / HOME / RECENTS，无需帧引用 |
 | `GET /rooms/{roomId}/screen/video` | 房间控制端 | 连续返回 H.264 Annex B 视频包，从关键帧开始，不转码 |
 | `POST /rooms/{roomId}/clock` | 房间控制端 | 设备支持时获取视频校时回执，供客户端估算画面延时 |
@@ -171,6 +176,22 @@ MoQ 为 51.4–54.1 ms；两种方式都没有超过 250 ms 的帧间停顿。�
 UDP 端口建连也能回退，HTTPS 主屏及截图通过。H.264 和 Opus 的真实 WebTransport
 传输已在本机协议测试验证，MI6 不支持采集播放音频。未评估公网弱网收益。
 25 项中继 Rust 测试、浏览器相关回归、APK 构建及 Lint 通过，摄像头播放器包哈希不变。
+
+#### 持续拖动控制通道
+
+浏览器仅在 `dragDatagramSupported` 为真时用房间 Bearer 令牌调用 `POST /control/ticket`。
+票据绑定当前手机连接，10 秒内单次使用，仅用于返回的控制 WebTransport 路径；
+媒体票据不可互用。控制会话只订阅该浏览器的 `room-control` 命名空间，不提供视频和房间目录。
+浏览器在 `commands` 可靠轨从 group 1 开始发送 `start`（归一化 `point` 与 `screenEpoch`）、
+`end`（最终 `point`）或 `cancel`；JSON 的 `phase` 标记阶段。普通移动经 `drag-moves`
+发送绝对坐标，载荷含 `point` 和 `afterCommandSeq`（本次 `start` 的 group 编号），
+Datagram group ID 单调增加。只接受当前拖动较新的坐标，Hub 等待转发时只保留最新样本。
+
+手机 Catalog 同时声明 `actions` 中的 `drag`、`dragMoveTrack:"drag-moves"` 和
+`dragMoveActionAnchor:true` 才开启该能力。Hub 复用手机现有可靠命令轨发送按下、最终坐标
+和抬起；普通移动继续走手机的 `drag-moves`，锚点换成 Hub 发出的按下命令编号。
+Hub 在浏览器断开或手势空闲超过 8 秒时结束该手势；手机链接断开时由手机释放触点。
+没有把未确认动作改走普通滑动重放。
 
 ## 设备接入约定
 

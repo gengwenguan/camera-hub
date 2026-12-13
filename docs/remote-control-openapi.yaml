@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Camera Hub 手机远控房间
-  version: "1.4"
+  version: "1.5"
 servers:
   - url: /api/v1/remote-control
     description: 配置了 remote-control 的 Hub 的 HTTPS 入口
@@ -193,6 +193,31 @@ paths:
         '501': {description: media_not_supported，设备未声明可播放的音视频轨}
         '503': {description: device_offline，设备不在线}
         default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/control/ticket:
+    x-relay-capability: drag-datagram
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: issueRoomDragTicket
+      description: 为远控网页签发仅用于当前房间持续拖动的一次性 WebTransport 票据，有效期 10 秒。与媒体票据不可互用。普通自动化动作仍使用 HTTPS。
+      responses:
+        '200':
+          description: 在 MoQT SETUP 中使用 OUT_OF_BAND token，不把票据附在 URL 中
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, port, path, namespace, instanceId, expiresInMs]
+                properties:
+                  ticket: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  port: {type: integer, minimum: 1, maximum: 65535}
+                  path: {type: string, enum: [/api/v1/remote-control/control/moq]}
+                  namespace: {type: string, enum: [room-control]}
+                  instanceId: {type: string}
+                  expiresInMs: {type: integer, enum: [10000]}
+        '429': {description: 未消费的票据达到房间上限}
+        '501': {description: drag_not_supported，手机未声明持续拖动数据报能力}
+        '503': {description: device_offline，设备不在线}
+        default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/screen/audio:
     x-relay-capability: audio
     parameters: [{$ref: '#/components/parameters/RoomId'}]
@@ -350,7 +375,7 @@ components:
       allOf:
         - {$ref: '#/components/schemas/RoomIdentity'}
         - type: object
-          required: [connected, tapSupported, swipeSupported, globalActionsSupported, snapshotSupported, videoSupported, videoClockSupported, audioSupported, mediaMoqSupported, apiBase, guideUrl, openapiUrl, authenticationRequired]
+          required: [connected, tapSupported, swipeSupported, globalActionsSupported, snapshotSupported, videoSupported, videoClockSupported, audioSupported, mediaMoqSupported, dragDatagramSupported, apiBase, guideUrl, openapiUrl, authenticationRequired]
           properties:
             connected: {type: boolean}
             tapSupported: {type: boolean, description: 本次连接是否支持点击；旧版设备默认只支持点击}
@@ -360,6 +385,7 @@ components:
             videoSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 H.264 可靠轨}
             videoClockSupported: {type: boolean, description: 设备是否支持与视频采样同源的校时回执}
             mediaMoqSupported: {type: boolean, description: Hub 可为本次设备会话签发 MoQ 媒体票据；不能保证观看端 UDP 可达}
+            dragDatagramSupported: {type: boolean, description: 手机声明可经 Hub 持续拖动；浏览器需另外建立控制通道}
             audioSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 Opus 可靠轨}
             apiBase: {type: string, description: 本房间 API 根路径，相对于当前 Hub HTTPS 源站}
             guideUrl: {type: string, description: 需携带同一房间 Bearer 令牌的指南路径}

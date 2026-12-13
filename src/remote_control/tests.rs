@@ -59,10 +59,17 @@ impl Hub {
         config.tls_key = dir.join("key.pem");
         config.certificates_config_file = dir.join("certificates.json");
         config.remote_control_file = dir.join("rooms.json");
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let pem = cert.cert.pem();
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        let today = chrono::Utc::now().date_naive();
+        use chrono::Datelike;
+        let date = |d: chrono::NaiveDate| rcgen::date_time_ymd(d.year(), d.month() as u8, d.day() as u8);
+        params.not_before = date(today.pred_opt().unwrap());
+        params.not_after = date(today.succ_opt().unwrap());
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
         std::fs::write(&config.tls_cert, &pem).unwrap();
-        std::fs::write(&config.tls_key, cert.key_pair.serialize_pem()).unwrap();
+        std::fs::write(&config.tls_key, key.serialize_pem()).unwrap();
         let ddns = DdnsControl::load(dir.join("ddns.json"), dir.join("ddns-status.json")).unwrap();
         let certs = CertificateService::load(&config, Arc::new(ddns))
             .await
@@ -94,6 +101,11 @@ impl Hub {
         let secure = app
             .clone()
             .nest("/off-link", off_link)
+            .route("/phone-control", get(crate::web::phone_control))
+            .route("/phone-control.js", get(crate::web::phone_control_app))
+            .route("/phone-control.css", get(crate::web::phone_control_style))
+            .route("/phone-stream.js", get(crate::web::phone_stream))
+            .route("/generated/relay-moq.js", get(crate::web::relay_moq))
             .route("/api/v1/auth/login", post(crate::auth::login))
             .layer(Extension(auth))
             .layer(Extension(TransportSecurity {
@@ -263,6 +275,9 @@ fn phone_client(root: &Path, token: &str) -> client::Client {
             value: token.as_bytes().to_vec(),
         })
 }
+
+#[path = "drag_tests.rs"]
+mod drag_tests;
 
 struct Phone {
     connection: Connection,

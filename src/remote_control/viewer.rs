@@ -17,18 +17,20 @@ pub(super) struct Tickets(Mutex<BTreeMap<TokenHash, Ticket>>);
 struct Ticket {
     expires: Instant,
     link: Weak<Link>,
+    control: bool,
 }
 
 impl Tickets {
-    fn insert(&self, link: &Arc<Link>) -> Result<String, ApiError> {
+    pub(super) fn insert(&self, link: &Arc<Link>, control: bool) -> Result<String, ApiError> {
         let mut tickets = self.0.lock().unwrap();
         let now = Instant::now();
         tickets.retain(|_, t| {
             t.expires > now && t.link.upgrade().is_some_and(|link| !*link.close.borrow())
         });
         let room = Arc::downgrade(link);
-        if tickets.len() >= MAX_TICKETS
-            || tickets.values().filter(|t| t.link.ptr_eq(&room)).count() >= PER_ROOM
+        if tickets.len() >= MAX_TICKETS * 2
+            || tickets.values().filter(|t| t.control == control && t.link.ptr_eq(&room)).count()
+                >= PER_ROOM
         {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -41,16 +43,22 @@ impl Tickets {
             Ticket {
                 expires: now + TICKET_AGE,
                 link: room,
+                control,
             },
         );
         Ok(token)
     }
 
-    pub(super) fn redeem(&self, value: &[u8]) -> Option<Arc<Link>> {
+    pub(super) fn redeem(&self, value: &[u8], control: bool) -> Option<Arc<Link>> {
         if value.len() != 64 {
             return None;
         }
-        let ticket = self.0.lock().unwrap().remove(&token_hash(value))?;
+        let mut tickets = self.0.lock().unwrap();
+        let key = token_hash(value);
+        if tickets.get(&key)?.control != control {
+            return None;
+        }
+        let ticket = tickets.remove(&key)?;
         if ticket.expires <= Instant::now() {
             return None;
         }
@@ -70,7 +78,7 @@ pub(super) async fn issue(
         return Err(ApiError(StatusCode::NOT_IMPLEMENTED, "media_not_supported"));
     }
     Ok(Json(json!({
-        "ticket": service.viewers.insert(link)?,
+        "ticket": service.viewers.insert(link, false)?,
         "port": service.device_port,
         "path": ENDPOINT,
         "namespace": NAMESPACE,

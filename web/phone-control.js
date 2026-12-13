@@ -55,12 +55,14 @@ function updateActions() {
         button.title = !s?.capabilities ? "等待手机连接" : !s.capabilities.globalActionsSupported
             ? "请升级手机 App 以支持此操作" : s.actionBusy ? "正在执行动作" : "";
     }
-    $("gestureHint").textContent = s?.capabilities && !s.capabilities.swipeSupported
+    $("gestureHint").textContent = s?.drag?.ready() && $("mode").value === "video"
+        ? "拖动时手机会随手指移动，松手结束。"
+        : s?.capabilities && !s.capabilities.swipeSupported
         ? "当前手机仅支持点击，请升级手机 App 后使用滑动。"
         : "点击或滑动画面可操作，滑动在松手后执行。按钮按手机能力启用。";
 }
 function setFocusMode(enabled, automatic = false) {
-    pointer = null;
+    cancelPointer();
     focusMode = enabled;
     orientationFocus = enabled && automatic;
     document.body.classList.toggle("focus-mode", enabled);
@@ -79,7 +81,7 @@ function fitScreen() {
     }
     const rotation = focusMode && touchViewer && !viewportOrientation.matches && displayRatio > 1 ? 90 : 0;
     if (rotation !== viewRotation) {
-        pointer = null;
+        cancelPointer();
         viewRotation = rotation;
         document.body.classList.toggle("rotated-view", rotation === 90);
     }
@@ -89,7 +91,7 @@ function fitScreen() {
     $("screenShell").style.height = `${width / ratio}px`;
 }
 function updateViewport() {
-    pointer = null;
+    cancelPointer();
     document.documentElement.style.setProperty("--viewport-height", `${visualViewport?.height ?? innerHeight}px`);
     document.documentElement.style.setProperty("--viewport-width", `${visualViewport?.width ?? innerWidth}px`);
     fitScreen();
@@ -105,7 +107,7 @@ function selectTab(name, focus = true) {
     document.querySelector(".panel-body").scrollTop = 0;
 }
 function openPanel(name, trigger) {
-    pointer = null;
+    cancelPointer();
     panelTrigger = trigger;
     if (!panel.open) panel.showModal();
     selectTab(name);
@@ -143,6 +145,10 @@ function renderMetrics() {
         : !s?.capabilities ? "—" : $("mode").value !== "video" ? "仅视频模式测量"
         : !s.capabilities.videoClockSupported ? "当前设备不支持" : "暂无有效测量";
     if (s?.video) void probeVideoClock(s, s.video, now);
+    if (s?.drag && s.dragReady !== s.drag.ready()) {
+        s.dragReady = s.drag.ready();
+        updateActions();
+    }
 }
 
 const errors = {
@@ -200,6 +206,46 @@ function getMoq(s) {
         s.moq = { abort, promise };
     }
     return s.moq.promise;
+}
+
+async function startDragTransport(s) {
+    if (!supportedMoq || !s.capabilities.dragDatagramSupported || s.dragAttempt ||
+        $("mode").value !== "video") return;
+    const attempt = new AbortController();
+    s.dragAttempt = attempt;
+    const signal = AbortSignal.any([attempt.signal, s.abort.signal]);
+    const timer = setTimeout(() => attempt.abort(), MOQ_MEDIA_MS);
+    try {
+        const module = await import("/generated/relay-moq.js");
+        const ticket = await (await request(s, "/control/ticket", {method:"POST"}, signal)).json();
+        const path = "/api/v1/remote-control/control/moq";
+        if (ticket.instanceId !== s.instanceId || ticket.path !== path || ticket.namespace !== "room-control" ||
+            !Number.isInteger(ticket.port) || ticket.port < 1 || ticket.port > 65535 ||
+            typeof ticket.ticket !== "string" || !/^[0-9a-f]{64}$/.test(ticket.ticket)) return;
+        const url = new URL(location.origin);
+        url.port = String(ticket.port);
+        url.pathname = path;
+        const drag = await module.openDrag({url, ticket:ticket.ticket, namespace:ticket.namespace, signal});
+        if (!current(s) || signal.aborted) { drag.close(); return; }
+        clearTimeout(timer);
+        s.drag = drag;
+        updateActions();
+        await drag.done;
+        if (current(s)) {
+            if (pointer?.drag === drag) {
+                cancelPointer();
+                feedback("拖动连接已断开，请松手后重试。", true);
+            }
+            s.drag = null;
+            updateActions();
+        }
+    } catch {
+        // The ordinary swipe remains available independently of WebTransport.
+    } finally {
+        clearTimeout(timer);
+        attempt.abort();
+        // Leave this attempt recorded until a page reconnect.
+    }
 }
 async function untilAbort(task, signal) {
     signal.throwIfAborted();
@@ -280,9 +326,18 @@ async function probeVideoClock(s, v, now) {
     }
 }
 
-function clearPicture(s) {
+function cancelPointer() {
+    const previous = pointer;
     pointer = null;
+    cancelAnimationFrame(previous?.moveRaf);
+    previous?.drag?.end();
+}
+function invalidatePicture(s, keepDrag = false) {
+    if (!keepDrag || !pointer?.drag) cancelPointer();
     s.picture = null;
+}
+function clearPicture(s) {
+    invalidatePicture(s);
     s.video?.latency?.clearFrames();
     $("liveLatency").textContent = "—";
     canvas.hidden = true;
@@ -295,7 +350,7 @@ function showPicture(s, image, meta, videoLatency) {
     if (!current(s)) return;
     const width = image.displayWidth || image.width, height = image.displayHeight || image.height;
     const resized = canvas.width !== width || canvas.height !== height;
-    if (resized) { pointer = null; canvas.width = width; canvas.height = height; }
+    if (resized) { cancelPointer(); canvas.width = width; canvas.height = height; }
     ctx.drawImage(image, 0, 0, width, height);
     const now = performance.now();
     s.picture = { ...meta, drawnAt: now };
@@ -334,7 +389,7 @@ function stopAudio(s) {
     releaseIdleMoq(s);
 }
 function disconnect(text = "已断开。") {
-    pointer = null;
+    cancelPointer();
     feedback("");
     const s = session;
     session = null;
@@ -385,7 +440,7 @@ async function snapshot(s) {
     }
 }
 async function video(s) {
-    const v = { abort: new AbortController(), decoder: null, metadata: new Map(), generation: null, waitingKey: true,
+    const v = { abort: new AbortController(), decoder: null, metadata: new Map(), generation: null,
         latency: s.capabilities.videoClockSupported ? new VideoLatency() : null, nextClockAt: 0, clockProbe: null };
     s.video = v;
     const active = () => current(s) && s.video === v;
@@ -399,8 +454,6 @@ async function video(s) {
         if (v.decoder?.state !== "closed") v.decoder?.close();
         v.decoder = null;
         v.metadata.clear();
-        v.generation = null;
-        v.waitingKey = true;
     };
     try {
         await readMedia(s, v, "video", async (packet, bytes) => {
@@ -413,14 +466,16 @@ async function video(s) {
                 typeof meta.keyFrame !== "boolean") throw new Error("视频参数无效");
             const generation = JSON.stringify([meta.generation, meta.screenEpoch, meta.codec, meta.width, meta.height]);
             if (v.generation !== generation) {
-                if (v.decoder?.state !== "closed") v.decoder?.close();
-                v.metadata.clear();
+                resetDecoder();
                 v.generation = generation;
-                v.waitingKey = true;
                 clearPicture(s);
+            }
+            if (!v.decoder) {
+                if (!meta.keyFrame) return;
+                const transport = v.transport;
                 const config = { codec: meta.codec, codedWidth: meta.width, codedHeight: meta.height, optimizeForLatency: true };
                 const support = await VideoDecoder.isConfigSupported(config);
-                if (!active()) return;
+                if (!active() || v.transport !== transport) return;
                 if (!support.supported) throw new Error("浏览器不支持该 H.264 格式");
                 const decoder = new VideoDecoder({
                     error: fail,
@@ -439,11 +494,14 @@ async function video(s) {
                 decoder.configure(config);
             }
             if (v.decoder.decodeQueueSize >= 24 || v.metadata.size >= 32) throw new Error("浏览器解码积压");
-            if (v.waitingKey && !meta.keyFrame) return;
-            v.waitingKey = false;
             v.metadata.set(timestamp, { ...meta, receivedAt: performance.now() });
             v.decoder.decode(new EncodedVideoChunk({ type: meta.keyFrame ? "key" : "delta", timestamp, data }));
-        }, resetDecoder, () => {
+        }, () => {
+            if (!active() || v.transport !== "moq") return;
+            // Keep the last frame visible, but never send gestures against it while recovering.
+            invalidatePicture(s, true);
+            resetDecoder();
+        }, () => {
             if (!active()) return;
             resetDecoder();
             clearPicture(s);
@@ -466,6 +524,7 @@ async function setMode(s) {
     else if (!s.capabilities.videoSupported) setStatus("设备未声明视频能力，请切换截图。", true);
     else {
         void video(s);
+        void startDragTransport(s);
     }
 }
 async function connect({ token, room }) {
@@ -543,7 +602,7 @@ function picturePoint(rect, rotation, x, y) {
 
 async function sendAction(s, name, fields, label) {
     if (!current(s) || s.actionBusy) return;
-    pointer = null;
+    cancelPointer();
     s.actionBusy = true;
     updateActions();
     feedback(`正在发送${label}…`);
@@ -570,21 +629,56 @@ for (const button of document.querySelectorAll("[data-global-action]")) {
 }
 
 canvas.addEventListener("pointerdown", e => {
+    if (!e.isPrimary) { cancelPointer(); return; }
+    if (pointer) return;
     const s = session, picture = s?.picture;
-    pointer = e.isPrimary && e.button === 0 && !panel.open && picture && !s.actionBusy
+    pointer = e.button === 0 && !panel.open && picture && !s.actionBusy
         ? { id: e.pointerId, x: e.clientX, y: e.clientY, at: performance.now(), moved: false,
             session: s, picture, rect: canvas.getBoundingClientRect(), rotation: viewRotation } : null;
     if (pointer) canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener("pointermove", e => {
-    if (pointer?.id === e.pointerId && Math.hypot(pointer.x - e.clientX, pointer.y - e.clientY) > 10)
-        pointer.moved = true;
-});
-canvas.addEventListener("pointercancel", () => { pointer = null; });
-canvas.addEventListener("lostpointercapture", () => { pointer = null; });
-canvas.addEventListener("pointerup", e => {
-    const start = pointer; pointer = null;
+    const start = pointer;
     if (!start || start.id !== e.pointerId) return;
+    if (Math.hypot(start.x - e.clientX, start.y - e.clientY) > 10) start.moved = true;
+    if (!start.moved) return;
+    const s = start.session;
+    if (!start.drag && s.drag?.ready() && $("mode").value === "video" &&
+        performance.now() - s.lastFrame <= 1000 &&
+        s.picture?.screenEpoch === start.picture.screenEpoch) {
+        const from = picturePoint(start.rect, start.rotation, start.x, start.y);
+        // A gesture may only switch to continuous mode once, before any swipe is sent.
+        if (from && s.drag.start(from, start.picture.screenEpoch)) start.drag = s.drag;
+    }
+    if (start.drag) {
+        start.nextPoint = dragPoint(start, e);
+        if (!start.moveRaf) start.moveRaf = requestAnimationFrame(() => {
+            start.moveRaf = null;
+            if (pointer === start && performance.now() - s.lastFrame <= 1000) {
+                start.drag.move(start.nextPoint);
+            }
+        });
+    }
+});
+function dragPoint(start, e) {
+    const {left, top, width, height} = start.rect;
+    const x = Math.max(0, Math.min(1, (e.clientX - left) / width));
+    const y = Math.max(0, Math.min(1, (e.clientY - top) / height));
+    return start.rotation === 90 ? {x:y, y:1-x} : {x, y};
+}
+canvas.addEventListener("pointercancel", e => { if (pointer?.id === e.pointerId) cancelPointer(); });
+canvas.addEventListener("lostpointercapture", e => { if (pointer?.id === e.pointerId) cancelPointer(); });
+canvas.addEventListener("pointerup", e => {
+    const start = pointer;
+    if (!start || start.id !== e.pointerId) return;
+    pointer = null;
+    if (start.drag) {
+        cancelAnimationFrame(start.moveRaf);
+        const s = start.session;
+        const point = current(s) && performance.now() - s.lastFrame <= 1000 ? dragPoint(start, e) : null;
+        start.drag.end(point);
+        return;
+    }
     const s = start.session, picture = start.picture, elapsed = performance.now() - start.at;
     if (!current(s) || !s.picture || s.actionBusy || panel.open ||
         s.picture.screenEpoch !== picture.screenEpoch) return;
@@ -681,7 +775,7 @@ $("copyAiAccess").addEventListener("click", async () => {
 $("openPanel").addEventListener("click", () => openPanel("settings", $("openPanel")));
 $("closePanel").addEventListener("click", () => panel.close());
 panel.addEventListener("close", () => {
-    pointer = null;
+    cancelPointer();
     const target = focusMode ? $("restoreControls") : panelTrigger ?? $("openPanel");
     target.focus();
     fitScreen();
@@ -707,7 +801,7 @@ $("restoreControls").addEventListener("click", () => { setFocusMode(false); fitS
 $("browserFullscreen").disabled = !document.fullscreenEnabled;
 $("fullscreenHint").textContent = document.fullscreenEnabled ? "" : "当前浏览器不支持全屏，可使用专注模式。";
 $("browserFullscreen").addEventListener("click", async () => {
-    pointer = null;
+    cancelPointer();
     try {
         await document.documentElement.requestFullscreen();
         panel.close();

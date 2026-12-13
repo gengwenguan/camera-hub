@@ -2,6 +2,13 @@
 
 从仓库根目录执行。测试运行日志、截图和临时数据放在仓库外，不提交实际设备配置、模型或录像。
 
+Hub 网页持续拖动的双跳验证（使用本机 Chromium、临时房间和模拟手机）：
+
+```sh
+CAMERA_HUB_BROWSER_PYTHON=/path/to/python-with-playwright \
+  cargo +1.95.0 test --locked --features remote-control browser_drags_before_lift_over_webtransport -- --ignored
+```
+
 | 脚本 | 覆盖范围 | 环境 |
 | --- | --- | --- |
 | `android_app.py` | 本机密码保存、Rust 服务启动、登录认证、APK 更新恢复、首页恢复麦克风、外部浏览器跳转 | 独立 Android 13+ 模拟器、ADB、带浏览器的镜像、已构建 APK |

@@ -1,4 +1,4 @@
-import { Clock, Errors, Origin, Path } from "@moq/relay-net";
+import { Clock, Errors, Origin, Path, Time } from "@moq/relay-net";
 import { connect } from "./node_modules/@moq/relay-net/connection/connect.js";
 
 const VERSION = "moq-transport-22";
@@ -70,6 +70,72 @@ export async function open({ url, namespace, ticket, signal }) {
                     signal.removeEventListener("abort", stop);
                     stop();
                 }
+            },
+        };
+    } catch (error) {
+        close();
+        throw error;
+    }
+}
+
+export async function openDrag({url, namespace, ticket, signal}) {
+    const publisher = new Origin.Producer();
+    let session, seq = 1, move = 1, anchor, closed = false;
+    const close = () => {
+        if (closed) return;
+        closed = true;
+        signal.removeEventListener("abort", close);
+        session?.close();
+        publisher.close();
+    };
+    try {
+        signal.throwIfAborted();
+        signal.addEventListener("abort", close, {once:true});
+        const route = publisher.route(Path.from(namespace));
+        const commands = route.broadcast.createTrack("commands", {
+            priority:32, maxAge:Clock.Duration.millis(5000),
+        });
+        const moves = route.broadcast.createDatagrams("drag-moves", {priority:32});
+        if (!commands || !moves) throw new Error("无法建立拖动轨道");
+        const wanted = commands.demand().wanted;
+        const encoder = new TextEncoder();
+        session = await connect({url, versions:[VERSION], websocket:{enabled:false},
+            tokens:[ticket], publish:publisher.consume(), signal});
+        signal.throwIfAborted();
+        if (session.version !== VERSION) throw new Error("MoQ 协议版本不匹配");
+        const done = Promise.resolve(session.closed).then(close);
+        const ready = () => !closed && wanted.peek() && moves.priority.peek() !== undefined;
+        const boundary = (body) => {
+            if (closed) return;
+            try {
+                commands.writeFrame({timestamp:Time.Timestamp.unscaled(seq),
+                    payload:encoder.encode(JSON.stringify(body))});
+                seq++;
+            } catch {
+                close();
+            }
+        };
+        return {
+            ready, done, close,
+            start(point, screenEpoch) {
+                if (!ready() || anchor !== undefined) return false;
+                anchor = seq;
+                boundary({phase:"start", point, screenEpoch});
+                return !closed;
+            },
+            move(point) {
+                if (!ready() || anchor === undefined) return;
+                try {
+                    moves.write({timestamp:Time.Timestamp.unscaled(move++),
+                        payload:encoder.encode(JSON.stringify({afterCommandSeq:anchor, point}))});
+                } catch {
+                    close();
+                }
+            },
+            end(point) {
+                if (anchor === undefined) return;
+                anchor = undefined;
+                boundary(point ? {phase:"end", point} : {phase:"cancel"});
             },
         };
     } catch (error) {
