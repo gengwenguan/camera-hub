@@ -2,6 +2,8 @@ use super::*;
 use base64::Engine;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moq_net_v22::Timescale;
+#[path = "datagrams_tests.rs"]
+mod packet_tests;
 
 // A 32x32 Constrained Baseline Annex B GOP and a 48 kHz stereo Opus packet,
 // encoded with FFmpeg. These are encoded bytes, not a simulated transport.

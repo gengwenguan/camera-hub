@@ -70,7 +70,7 @@
             </form>
             <p class="hint" id="credentialHint">填写控制端令牌，或打开手机提供的完整控制链接。</p>
             <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
-            <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="https">HTTPS</option><option value="moq" disabled>MoQ（实验）</option></select></label>
+            <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
             <p class="hint">MoQ 无法播放时自动回退 HTTPS。此选项只影响音视频。</p>
             <div class="setting-row"><span>播放声音</span><button id="sound" class="secondary-button" type="button" disabled aria-pressed="false">开启声音</button></div>
             <p id="audioStatus" class="hint"></p>

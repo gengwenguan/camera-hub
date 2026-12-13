@@ -1,4 +1,5 @@
 mod clock;
+mod datagrams;
 mod drag;
 mod guide;
 mod media;
@@ -175,6 +176,7 @@ struct RoomStatus<'a> {
     global_actions_supported: bool,
     video_clock_supported: bool,
     media_moq_supported: bool,
+    media_datagram_supported: bool,
     drag_datagram_supported: bool,
     snapshot_supported: bool,
     video_supported: bool,
@@ -201,6 +203,7 @@ impl Room {
             media_moq_supported: self.link.as_ref().is_some_and(|link| {
                 link.media.has(media::Kind::Video) || link.media.has(media::Kind::Audio)
             }),
+            media_datagram_supported: self.link.as_ref().is_some_and(|link|link.media.supports_packets()),
             drag_datagram_supported: self.link.as_ref().is_some_and(|link| link.drag.is_some()),
             snapshot_supported: self
                 .link
@@ -269,6 +272,7 @@ impl RemoteControlService {
                 "/api/v1/remote-control/rooms/{room}/media/ticket",
                 post(viewer::issue),
             )
+            .route("/api/v1/remote-control/rooms/{room}/media/keyframe",post(datagrams::request_key))
             .route(
                 "/api/v1/remote-control/rooms/{room}/control/ticket",
                 post(drag::issue),

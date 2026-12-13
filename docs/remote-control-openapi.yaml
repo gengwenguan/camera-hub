@@ -189,9 +189,21 @@ paths:
                   namespace: {type: string, enum: [room-media]}
                   instanceId: {type: string}
                   expiresInMs: {type: integer, enum: [10000]}
+                  mediaDatagramSupported: {type: boolean, description: 可订阅 video-datagram / audio-datagram，原始媒体分片按连接音频优先转发；旧端可缺省}
         '429': {description: media_ticket_limit，未消费的票据达到上限}
         '501': {description: media_not_supported，设备未声明可播放的音视频轨}
         '503': {description: device_offline，设备不在线}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/media/keyframe:
+    x-relay-capability: media-datagram
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: requestRoomVideoKeyframe
+      description: 无请求正文。使用本房间控制端 Bearer 令牌，请求当前手机为 Datagram 视频产生新关键帧。Hub 按设备连接合并请求，最多每 150 ms 转发一次，不保证请求立即编码。
+      responses:
+        '204': {description: 已接受或合并请求，不能据此认定画面已恢复}
+        '501': {description: media_not_supported，设备未声明视频 Datagram}
+        '503': {description: device_offline，设备离线}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/control/ticket:
     x-relay-capability: drag-datagram
@@ -385,6 +397,7 @@ components:
             videoSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 H.264 可靠轨}
             videoClockSupported: {type: boolean, description: 设备是否支持与视频采样同源的校时回执}
             mediaMoqSupported: {type: boolean, description: Hub 可为本次设备会话签发 MoQ 媒体票据；不能保证观看端 UDP 可达}
+            mediaDatagramSupported: {type: boolean, description: 本次设备会话声明兼容媒体 Datagram，Hub 可逐对象转发；每个观看连接内音频优先于视频}
             dragDatagramSupported: {type: boolean, description: 手机声明可经 Hub 持续拖动；浏览器需另外建立控制通道}
             audioSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 Opus 可靠轨}
             apiBase: {type: string, description: 本房间 API 根路径，相对于当前 Hub HTTPS 源站}

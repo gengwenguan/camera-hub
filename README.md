@@ -544,6 +544,8 @@ Termux 等无 Root 平台由适配器覆盖为 8080/8443。HTTPS 使用自签名
 - `vendor/moq-native` 只保留上游尚未支持的 `ring` feature 补丁，来源和差异记录在
   [`vendor/README.md`](vendor/README.md)；`web-transport-quinn` 直接来自 crates.io。
 - Web 依赖由 `package-lock.json` 固定。
+- 手机房间的 MoQ 0.22 / kuic 0.1.1 采用固定归档加补丁；直接 Cargo 构建前运行
+  `python3 moq/prepare-deps.py`。Android 构建会自动执行。见 [补丁说明](moq/README.md)。
 - 语音模型、AI 资源和 ACME 工具均固定版本并在使用前校验 SHA-256。
 
 ## 部署适配器
@@ -559,6 +561,7 @@ Termux 等无 Root 平台由适配器覆盖为 8080/8443。HTTPS 使用自签名
 ### 通用 Linux
 
 ```bash
+python3 moq/prepare-deps.py
 cargo build --release --bin camera-hub
 CAMERA_HUB_DATA_DIR=/srv/camera-hub/data ./target/release/camera-hub server
 ```

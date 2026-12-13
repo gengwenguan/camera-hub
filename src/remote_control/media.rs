@@ -19,6 +19,18 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn datagram_name(self) -> &'static str {
+        match self {
+            Self::Video => "video-datagram",
+            Self::Audio => "audio-datagram",
+        }
+    }
+    pub(super) fn rank(self) -> u8 {
+        match self {
+            Self::Video => 32,
+            Self::Audio => 90,
+        }
+    }
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Video => "video",
@@ -45,6 +57,8 @@ impl Kind {
 pub(super) struct Capabilities {
     pub video: bool,
     audio: bool,
+    video_datagram: bool,
+    audio_datagram: bool,
 }
 
 impl Capabilities {
@@ -58,6 +72,12 @@ impl Capabilities {
                 continue;
             }
             match (track["name"].as_str(), track["packaging"].as_str()) {
+                (Some("video-datagram"), Some("ai-control.screen.fragments.v1")) => {
+                    caps.video_datagram = true
+                }
+                (Some("audio-datagram"), Some(AUDIO_FORMAT)) => {
+                    caps.audio_datagram |= track["codec"] == "opus"
+                }
                 (Some("video"), Some(VIDEO_FORMAT)) => {
                     // The phone only knows the codec profile after encoding its first IDR.
                     caps.video |= track["codec"].is_null()
@@ -74,6 +94,9 @@ impl Capabilities {
 }
 
 pub(super) struct Media {
+    video_packets: Option<Arc<datagrams::Relay>>,
+    audio_packets: Option<Arc<datagrams::Relay>>,
+    pub(super) key: Arc<tokio::sync::Notify>,
     device: broadcast::Consumer,
     caps: Capabilities,
     progress: watch::Sender<Option<u64>>,
@@ -86,8 +109,30 @@ impl Media {
         device: broadcast::Consumer,
         caps: Capabilities,
         progress: watch::Sender<Option<u64>>,
+        instance: &str,
+        closing: watch::Receiver<bool>,
+        key: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
+            video_packets: (caps.video && caps.video_datagram).then(|| {
+                datagrams::Relay::new(
+                    device.clone(),
+                    Kind::Video,
+                    instance.into(),
+                    closing.clone(),
+                    key.clone(),
+                )
+            }),
+            audio_packets: (caps.audio && caps.audio_datagram).then(|| {
+                datagrams::Relay::new(
+                    device.clone(),
+                    Kind::Audio,
+                    instance.into(),
+                    closing,
+                    key.clone(),
+                )
+            }),
+            key,
             device,
             caps,
             progress,
@@ -103,7 +148,16 @@ impl Media {
         }
     }
 
-    fn permit(&self, kind: Kind) -> Result<OwnedSemaphorePermit, ApiError> {
+    pub(super) fn packets(&self, kind: Kind) -> Option<&Arc<datagrams::Relay>> {
+        match kind {
+            Kind::Video => self.video_packets.as_ref(),
+            Kind::Audio => self.audio_packets.as_ref(),
+        }
+    }
+    pub(super) fn supports_packets(&self) -> bool {
+        self.video_packets.is_some() && (!self.caps.audio || self.audio_packets.is_some())
+    }
+    pub(super) fn permit(&self, kind: Kind) -> Result<OwnedSemaphorePermit, ApiError> {
         let slots = match kind {
             Kind::Video => &self.video_slots,
             Kind::Audio => &self.audio_slots,
@@ -372,19 +426,19 @@ async fn forward_group(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Header<'a> {
+pub(super) struct Header<'a> {
     #[serde(rename = "type")]
-    kind: &'a str,
-    version: u32,
-    instance_id: &'a str,
-    timestamp_us: &'a str,
-    codec: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) version: u32,
+    pub(super) instance_id: &'a str,
+    pub(super) timestamp_us: &'a str,
+    pub(super) codec: &'a str,
     key_frame: Option<bool>,
-    sample_rate: Option<u32>,
-    channels: Option<u32>,
+    pub(super) sample_rate: Option<u32>,
+    pub(super) channels: Option<u32>,
 }
 
-fn header_of(packet: &[u8]) -> Result<Header<'_>> {
+pub(super) fn header_of(packet: &[u8]) -> Result<Header<'_>> {
     ensure!(packet.len() > 4, "missing media header");
     let len = u32::from_be_bytes(packet[..4].try_into()?) as usize;
     ensure!(

@@ -53,6 +53,8 @@ MoQ 建连、首包或后续媒体超时会回退该轨的 HTTPS，状态页显�
 0.6.8 在 MoQ 视频短暂换组时保留上一帧，等新关键帧绘制后再恢复画面点击和滑动。
 0.6.9 与支持该能力的手机端配合，可在视频模式使用单指持续拖动。
 0.6.10 支持在中继页面原地长按，可继续使用手机端 0.1.89。
+0.6.11 配合手机 0.1.91，可选择「MoQ Datagram（实验）」：手机 → Hub → 浏览器逐分片
+转发，每个观看连接优先发送音频；不等待完整视频帧到齐。默认仍为 HTTPS。
 
 - 支持 WebCodecs 的 HTTPS 浏览器默认播放 H.264 视频；也可切换到「截图」并手动刷新。
 - 点击或滑动画面使用手势开始时所见画面的实例和帧引用，自动反向映射显示旋转。
@@ -157,12 +159,30 @@ Hub 收到首个有效包才返回 `200`。房间离线为 `503 device_offline`�
 
 #### 可选 WebTransport 下行
 
+新的手机 MoQ APK 同时声明媒体 Datagram 时，房间状态和媒体票据返回
+`mediaDatagramSupported:true`。网页可选择「MoQ Datagram（实验）」，订阅
+`video-datagram` / `audio-datagram`。Hub 在收到合法分片时即转发，保留对象键和原字节，
+不等视频整帧、不解码；只有 Track Alias、WebTransport 头和 QUIC 包号随下游重新生成。
+每个观看连接按音频 rank 90、视频 rank 32 选择下一包，同 rank 按字节轮转。
+这只约束该连接可用的下一次发送机会，不保证跨观看者排序或保底带宽。
+
+每个房间每轨一个上游订阅和缓存，读者游标独立。视频缓存最多 512 片 / 512 KiB /
+200 ms，音频 8 包 / 120 ms；每轨至多 4 个观看者，与 HTTPS、可靠 MoQ 共用名额。
+上游 SDK 的媒体接收环显式扩大至视频 512 片 / 512 KiB，普通轨仍保持原有上限。
+SDK 接收环和业务缓存分别有界。浏览器只保留 6 个帧号、缺片等 100 ms，异常或超过
+4 秒没有可播放媒体时回退 HTTPS。`POST /media/keyframe` 使用当前房间的 Bearer 令牌，
+请求沿可靠命令轨到手机，Hub 按连接合并并限制到每 150 ms 最多一次。
+
+首版两跳均不补发媒体。直连实验的 200 ms / 3 次策略不隐式应用到 Hub。
+多个 Datagram 观看者复用同一份上行分片；如果同房间同时存在 HTTPS／可靠 MoQ 观看者，
+手机按需另外发布可靠媒体，编码复用但上行会发送两份。旧手机、旧 Hub 继续使用可靠轨。
+
 - 用 HTTPS 房间 Bearer 令牌 `POST /media/ticket`。响应的 `port` 与手机接入端口相同
   （APK 默认 UDP 4443），`path` 是此 UDP 监听上的 WebTransport 观看路径。浏览器使用网页
   的 HTTPS 主机名和正常证书校验，不把房间令牌或票据放进查询参数。
 - 票据只在签发时对应的设备连接有效，保留 10 秒、只使用一次，放入 MoQT draft-22
   的 SETUP OUT_OF_BAND token。每个会话只发布独立命名空间 `room-media` 下兼容的
-  `video`、`audio` 可靠轨，不提供控制、结果、截图等轨道，也不接收客户端发布。
+  `video`、`audio` 可靠轨及设备声明支持的媒体 Datagram 轨，不提供控制、结果、截图等轨道，也不接收客户端发布。
   撤销房间或替换设备即关闭旧观看会话。
 - 音频和视频按需订阅，可复用一个观看会话。媒体和 HTTPS 共用每轨四个观看名额；
   每个 WebTransport 会话缓存池上限 768 KiB。Hub 沿用相同的帧校验与设备消费确认，
@@ -251,10 +271,18 @@ Hub 只从发起请求的设备连接 FETCH group `8`。命令与帧引用是应
 ## 本地验证
 
 ```sh
-cargo +1.95.0 test --locked --features remote-control remote_control::tests
+python3 moq/prepare-deps.py
+cargo +1.95.0 test --locked --features remote-control --bin camera-hub -- remote_control
 ```
 
 测试使用本地 HTTPS 和真实 UDP/QUIC socket，覆盖截图后按帧点击、2 MiB 图片、超时与迟到回执、音视频按需订阅、GOP 内连续帧、视频消费确认、多观看者、跨房间隔离、连接替换/撤销和空闲保活。模拟设备发布 Catalog、编码对象及回执；这组测试不替代 Android 设备实测。
+
+0.6.11 本地验证：33 项原生远控回归与 1 项真实 Chromium 双跳 Datagram 用例通过。
+测试只先发送 80 KiB 帧的首片，观察到浏览器收到后才发送剩余分片；随后完成组帧，
+并收到 Opus 包。另覆盖双观看者独立读取、最后订阅释放、重复片不续期、缓存上限、
+GOP 淘汰、MTU 不兼容、关键帧请求鉴权与限频。3 项网页传输选项 / 回退回归、
+Web 类型检查、APK 构建和 Lint 通过。此版本尚未部署；未据此确认公网弱网、
+跨观看者出口公平或 Android 10+ 实机音频效果。两跳媒体补发均关闭。
 
 0.6.1 浏览器入口已用本机真实 Hub / UDP QUIC 与 H.264、Opus 测试媒体验证 Chromium
 解码播放。另覆盖 HTTP 逐字节分块、合并记录、非法长度与截断、截图归一化坐标、

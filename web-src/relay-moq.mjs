@@ -1,5 +1,6 @@
 import { Clock, Errors, Origin, Path, Time } from "@moq/relay-net";
 import { connect } from "./node_modules/@moq/relay-net/connection/connect.js";
+import {readVideoDatagrams} from "./video-datagrams.mjs";
 
 const VERSION = "moq-transport-22";
 const MAX_BYTES = { video: 256 * 1024, audio: 16 * 1024 };
@@ -9,7 +10,7 @@ const ranges = {
         order: "ascending" }],
 };
 
-export async function open({ url, namespace, ticket, signal }) {
+export async function open({ url, namespace, ticket, signal, datagrams = false, requestKey = () => {} }) {
     const subscriber = new Origin.Producer();
     let session, broadcast;
     const close = () => {
@@ -30,8 +31,39 @@ export async function open({ url, namespace, ticket, signal }) {
         broadcast = await subscriber.request(Path.from(namespace)).broadcast();
         signal.throwIfAborted();
         return {
+            datagrams,
             async read(kind, signal, accept, gap) {
                 signal.throwIfAborted();
+                if (datagrams) {
+                    const track=broadcast.datagrams(`${kind}-datagram`);
+                    const stop=()=>track.close();
+                    signal.addEventListener("abort",stop,{once:true});
+                    try {
+                        if (kind==="video") {
+                            await readVideoDatagrams(track,accept,(request)=>{
+                                gap();
+                                if (request) requestKey();
+                            });
+                        } else {
+                            let last=-1n;
+                            for (;;) {
+                                const packet=await track.recv();
+                                signal.throwIfAborted();
+                                if (!packet) break;
+                                if (packet.payload.byteLength>1000) throw new Error("音频 Datagram 过大");
+                                const timestamp=BigInt(packet.timestamp.value);
+                                if (timestamp<=last) continue;
+                                last=timestamp;
+                                await accept(packet.payload);
+                            }
+                        }
+                        signal.throwIfAborted();
+                        throw new Error("MoQ Datagram 媒体已结束");
+                    } finally {
+                        signal.removeEventListener("abort",stop);
+                        stop();
+                    }
+                }
                 const track = broadcast.track(kind).subscribe({ ranges: ranges[kind] });
                 const stop = () => track.close();
                 signal.addEventListener("abort", stop, { once: true });

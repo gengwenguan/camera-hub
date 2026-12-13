@@ -1,0 +1,116 @@
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -1273,7 +1273,10 @@
+ 					&& !can_send.acks
+ 					&& can_send.other
+ 					&& (buf_capacity - builder.datagram_start) == self.path.current_mtu() as usize
+-					&& self.streams.datagram_bytes() == 0),
++					&& self.streams.datagram_bytes() == 0
++					// A source wake promises a chance to poll, not a payload:
++					// expiry/cancellation may leave only the bundled ACK.
++					&& !sent.source_polled),
+ 				"SendableFrames was {can_send:?}, but only ACKs have been written"
+ 			);
+ 			pad_datagram |= sent.requires_padding;
+@@ -4447,6 +4450,7 @@
+ 				&mut sent.stream_frames,
+ 				now,
+ 				&mut sent.media_tags,
++				&mut sent.source_polled,
+ 			);
+ 			sent.non_retransmits |= datagrams > 0;
+ 			// Only a packet with nothing new to send probes, so its STREAM frames are all
+@@ -5323,6 +5327,7 @@
+ 
+ #[derive(Default)]
+ struct SentFrames {
++	source_polled: bool,
+ 	media_tags: Vec<streams::media::Tag>,
+ 	retransmits: ThinRetransmits,
+ 	largest_acked: Option<u64>,
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -1006,7 +1006,7 @@
+ 		fair: bool,
+ 		written: &mut StreamMetaVec,
+ 	) -> u64 {
+-		self.write_packet_frames(buf, payload, fair, written, Instant::ZERO, &mut Vec::new())
++		self.write_packet_frames(buf, payload, fair, written, Instant::ZERO, &mut Vec::new(), &mut false)
+ 	}
+ 
+ 	pub(crate) fn write_packet_frames(
+@@ -1017,6 +1017,7 @@
+ 		written: &mut StreamMetaVec,
+ 		now: Instant,
+ 		tags: &mut Vec<super::media::Tag>,
++		source_polled: &mut bool,
+ 	) -> u64 {
+ 		let max_buf_size = payload.end;
+ 		let mut datagrams = 0;
+@@ -1031,6 +1032,7 @@
+ 				None => break,
+ 				Some(Next::Stream(id)) => id,
+ 				Some(Next::Source(super::media::SLOT)) => {
++					*source_polled = true;
+ 					use super::media::{SLOT, Turn};
+ 					let sources = self.sources.as_mut().unwrap();
+ 					let media = sources.media.as_mut().unwrap();
+@@ -1052,6 +1054,7 @@
+ 					continue;
+ 				}
+ 				Some(Next::Source(index)) => {
++					*source_polled = true;
+ 					let sources = self.sources.as_mut().expect("source registry exists");
+ 					let max_size = sources.max_size;
+ 					let source = sources.entries.get_mut(&index).expect("scheduled source exists");
+--- a/src/tests/datagram_source.rs
++++ b/src/tests/datagram_source.rs
+@@ -60,6 +60,48 @@
+ 		calls: Default::default(),
+ 		dropped: Default::default(),
+ 	}
++}
++
++#[test]
++fn scheduled_source_may_wake_without_data_while_ack_is_pending() {
++	struct Empty(Arc<AtomicU64>);
++	impl datagram::ScheduledSource for Empty {
++		fn next_datagram(&mut self, _: usize, _: Option<u64>) -> Option<datagram::Outgoing> {
++			self.0.fetch_add(1, Ordering::Relaxed);
++			None
++		}
++	}
++	let mut pair = Pair::default();
++	let (client, server) = pair.connect();
++	pair.drive();
++	let calls = Arc::new(AtomicU64::new(0));
++	let id = pair
++		.client_datagrams(client)
++		.add_scheduled_source(
++			Box::new(Empty(calls.clone())),
++			datagram::SourceOptions {
++				fresh_rank: 32,
++				repair_rank: None,
++			},
++		)
++		.unwrap();
++	for _ in 0..11 {
++		// Non-eliciting packets cause an ACK to be bundled only after a sender
++		// commits to writing another frame. A ready source can still decline.
++		let now = pair.time;
++		let packet = pair.server_conn_mut(server).forge_packet(now, SpaceId::Data, &[0x00]);
++		pair.client
++			.inbound
++			.push_back((now, None, BytesMut::from(packet.as_slice())));
++	}
++	pair.client_datagrams(client).notify_source(id);
++	pair.drive_client();
++	pair.drive();
++	let before = calls.load(Ordering::Relaxed);
++	assert!(before > 0 && before <= 8, "empty callback must not spin");
++	pair.drive();
++	assert_eq!(calls.load(Ordering::Relaxed), before);
++	assert!(pair.server_datagrams(server).recv().is_none());
+ }
+ 
+ #[test]

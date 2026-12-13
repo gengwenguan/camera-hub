@@ -17,7 +17,7 @@ impl Contract {
                     path.starts_with(&format!("{ROOM_PREFIX}/"))
                         && matches!(
                             capability.as_str(),
-                            Some("always" | "tap" | "swipe" | "global" | "snapshot" | "video" | "audio" | "video-clock" | "media-moq" | "drag-datagram")
+                            Some("always" | "tap" | "swipe" | "global" | "snapshot" | "video" | "audio" | "video-clock" | "media-moq" | "media-datagram" | "drag-datagram")
                         ),
                     "invalid relay capability on {path}"
                 );
@@ -47,6 +47,7 @@ impl Contract {
                     "video" => status["videoSupported"] == true,
                     "video-clock" => status["videoClockSupported"] == true,
                     "media-moq" => status["mediaMoqSupported"] == true,
+                    "media-datagram" => status["mediaDatagramSupported"] == true,
                     "drag-datagram" => status["dragDatagramSupported"] == true,
                     "audio" => status["audioSupported"] == true,
                     _ => false,

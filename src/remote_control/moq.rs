@@ -374,6 +374,8 @@ async fn device_loop(
     let (consumed, mut progress) = watch::channel(None);
     let (moves, mut latest_move) = watch::channel::<Option<drag::Move>>(None);
     let (failed_drag, errors) = watch::channel(None);
+    let key_request = Arc::new(tokio::sync::Notify::new());
+    let mut last_key = Instant::now() - Duration::from_secs(1);
     if !service.activate(
         who,
         Arc::new(Link {
@@ -386,7 +388,7 @@ async fn device_loop(
                 requests: probes,
                 slot: Semaphore::new(1),
             }),
-            media: media::Media::new(device.device.clone(), device.media, consumed),
+            media: media::Media::new(device.device.clone(), device.media, consumed, &device.instance, closing.clone(),key_request.clone()),
             viewer_slots: Arc::new(Semaphore::new(viewer::PER_ROOM)),
             control_slots: Arc::new(Semaphore::new(viewer::PER_ROOM)),
             drag: device.moves.is_some().then_some(drag::Device { moves, errors }),
@@ -512,6 +514,13 @@ async fn device_loop(
                     write_command(&mut device.commands, seq, &device.instance, &device.control_id, Command::Ping)?;
                     seq += 1;
                 }
+                _ = key_request.notified() => {
+                    if last_key.elapsed() >= Duration::from_millis(150) {
+                        write_command(&mut device.commands,seq,&device.instance,&device.control_id,Command::RequestVideoKey)?;
+                        seq+=1;
+                        last_key=Instant::now();
+                    }
+                }
             }
         };
         match message {
@@ -567,6 +576,7 @@ async fn wait_pending(pending: &Option<Call>) {
 }
 
 enum Command<'a> {
+    RequestVideoKey,
     Ping,
     Clock,
     Snapshot,
@@ -585,6 +595,7 @@ fn write_command(
         "type": "ping", "seq": seq, "instanceId": instance, "controlSessionId": control,
     });
     match command {
+        Command::RequestVideoKey => {envelope["type"]="requestVideoKey".into();}
         Command::Ping => (),
         Command::Clock => {
             envelope["type"] = "clock".into();

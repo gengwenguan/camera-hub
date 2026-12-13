@@ -1,5 +1,5 @@
 use super::*;
-use moq_net_v22::{SessionError, Timescale, origin, session, track};
+use moq_net_v22::{SessionError, Timescale, datagram, origin, session, track};
 use moq_tokio_v22::server;
 use std::sync::Weak;
 
@@ -29,7 +29,10 @@ impl Tickets {
         });
         let room = Arc::downgrade(link);
         if tickets.len() >= MAX_TICKETS * 2
-            || tickets.values().filter(|t| t.control == control && t.link.ptr_eq(&room)).count()
+            || tickets
+                .values()
+                .filter(|t| t.control == control && t.link.ptr_eq(&room))
+                .count()
                 >= PER_ROOM
         {
             return Err(ApiError(
@@ -84,6 +87,7 @@ pub(super) async fn issue(
         "namespace": NAMESPACE,
         "instanceId": link.instance,
         "expiresInMs": TICKET_AGE.as_millis(),
+        "mediaDatagramSupported": link.media.supports_packets(),
     })))
 }
 
@@ -109,6 +113,18 @@ pub(super) async fn serve(request: server::Request, link: Arc<Link>) -> Result<(
     };
     let video = create(media::Kind::Video)?;
     let audio = create(media::Kind::Audio)?;
+    let packets = |kind: media::Kind| -> Result<Option<datagram::Producer>> {
+        let Some(relay) = link.media.packets(kind) else {
+            return Ok(None);
+        };
+        let mut track = broadcast
+            .create_datagrams(kind.datagram_name(), datagram::Info::default())
+            .context("create viewer Datagrams")?;
+        track.set_scheduled_source(relay.clone(), relay.options())?;
+        Ok(Some(track))
+    };
+    let video_packets = packets(media::Kind::Video)?;
+    let audio_packets = packets(media::Kind::Audio)?;
     let mut limits = session::Limits::default();
     // This transport is publisher-only; a viewer never gets an upstream route.
     limits.announces = 0;
@@ -127,6 +143,8 @@ pub(super) async fn serve(request: server::Request, link: Arc<Link>) -> Result<(
         _ = async { tokio::join!(
             media::publish(media::Kind::Video, &link, video),
             media::publish(media::Kind::Audio, &link, audio),
+            datagrams::publish(&link,media::Kind::Video,video_packets),
+            datagrams::publish(&link,media::Kind::Audio,audio_packets),
         ); } => session.abort(SessionError::Cancel.into()),
     }
     Ok(())

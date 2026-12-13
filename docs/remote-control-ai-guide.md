@@ -33,6 +33,13 @@
 
 ## 接入顺序
 
+`mediaDatagramSupported` 为 true 时，网页「音视频传输」可选「MoQ Datagram（实验）」。
+Hub 收到一个视频分片或 Opus 包即可转发，不等待整帧，也不解码。每个观看者独立排队，
+音频优先于视频；这不保证不同观看者之间的全局发送顺序或带宽。此路径首版不补发媒体，
+缺片由浏览器等待下一张完整关键帧；`POST /media/keyframe` 可请求新关键帧。
+默认仍为 HTTPS；Datagram 无法持续播放时自动回退。混用两种传输的观看者会使手机
+同时发送可靠媒体与 Datagram，增加上行带宽，编码仍复用一次。
+
 1. 从提供者的链接取 Hub HTTPS 源站、房间号与控制端令牌。浏览器控制链接中的
    `#token=…` 是 URL 片段，HTTP 客户端不会自动把它变成认证信息。
 2. 将令牌放入 `Authorization: Bearer <controllerToken>` 请求头。

@@ -1,0 +1,740 @@
+--- a/src/quic/driver/connection.rs
++++ b/src/quic/driver/connection.rs
+@@ -178,6 +178,8 @@
+ 		let this = self.get_mut();
+ 		let waiter = this.park.hold(cx);
+ 		let conn = &mut *this.conn.state.lock();
++		this.conn.shared.sources.wake.register(cx.waker());
++		this.conn.shared.sources.drain(&mut conn.inner);
+ 		let _guard = this.span.enter();
+ 		// Every packet this poll opens or seals pays one DIT toggle rather than one per rind call.
+ 		let _dit = moq_crypto::cpu::Dit::hold();
+@@ -228,6 +230,7 @@
+ 
+ impl Drop for ConnectionDriver {
+ 	fn drop(&mut self) {
++		self.conn.shared.sources.close();
+ 		// Nothing drives the connection anymore, so no close goes out and no timer fires: publish
+ 		// its end now rather than leave every waiter hanging. After a normal end it is already
+ 		// published, and this keeps it. The endpoint hears the end too, since the application can
+@@ -518,6 +521,34 @@
+ 		self.0.state.lock().inner.datagrams().max_size()
+ 	}
+ 
++	/// Register a lazy source. Dropping its last handle asynchronously cancels it.
++	pub fn scheduled_datagram_source(
++		&self,
++		source: Box<dyn kuic::datagram::ScheduledSource>,
++		options: kuic::datagram::SourceOptions,
++	) -> Option<moq_net::transport::DatagramSourceHandle> {
++		let id = self
++			.0
++			.state
++			.lock()
++			.inner
++			.datagrams()
++			.add_scheduled_source(source, options)
++			.ok()?;
++		Some(self.0.shared.sources.handle(id))
++	}
++
++	/// Register a source in its subscription's ordinary send group.
++	pub fn datagram_source(
++		&self,
++		source: Box<dyn kuic::datagram::Source>,
++		options: send::Options<'_>,
++	) -> Option<moq_net::transport::DatagramSourceHandle> {
++		let options = options.to_quic(&self.0.0);
++		let id = self.0.state.lock().inner.datagrams().add_source(source, options).ok()?;
++		Some(self.0.shared.sources.handle(id))
++	}
++
+ 	/// The peer's UDP address
+ 	///
+ 	/// If [`kuic::server::Config::migration`] is `true`, clients may change addresses at will, e.g. when
+@@ -691,6 +722,7 @@
+ 
+ #[derive(Debug, Default)]
+ pub(crate) struct Shared {
++	sources: Arc<datagram::SourceSignals>,
+ 	/// Number of live handles that can used to initiate or handle I/O; excludes the driver
+ 	ref_count: AtomicUsize,
+ 	/// Refreshed by every driver poll, so readers never wake the driver to sample.
+--- a/src/quic/driver/datagram.rs
++++ b/src/quic/driver/datagram.rs
+@@ -1,10 +1,96 @@
+ //! Errors from sending a datagram.
+ 
++use futures::task::AtomicWaker;
+ use std::io;
++use std::sync::{
++	Arc, Mutex,
++	atomic::{AtomicBool, Ordering},
++};
+ 
+ use thiserror::Error;
+ 
+ use crate::quic::driver::connection::Error as ConnectionError;
++
++/// Source notifications never acquire the connection lock, including during drop.
++/// One ready signal per registration bounds a producer's notification burst.
++#[derive(Debug, Default)]
++pub(crate) struct SourceSignals {
++	queue: Mutex<Vec<Signal>>,
++	pub(crate) wake: AtomicWaker,
++	closed: AtomicBool,
++}
++
++#[derive(Debug)]
++enum Signal {
++	Ready(Arc<Ready>),
++	Cancel(kuic::datagram::SourceId),
++}
++
++#[derive(Debug)]
++struct Ready {
++	id: kuic::datagram::SourceId,
++	queued: AtomicBool,
++}
++
++impl SourceSignals {
++	pub(crate) fn handle(self: &Arc<Self>, id: kuic::datagram::SourceId) -> moq_net::transport::DatagramSourceHandle {
++		moq_net::transport::DatagramSourceHandle(Arc::new(Registration {
++			signals: self.clone(),
++			ready: Arc::new(Ready {
++				id,
++				queued: AtomicBool::new(false),
++			}),
++		}))
++	}
++
++	pub(crate) fn drain(&self, conn: &mut kuic::connection::Connection) {
++		let queued = std::mem::take(&mut *self.queue.lock().unwrap());
++		for signal in queued {
++			match signal {
++				Signal::Ready(ready) => {
++					ready.queued.store(false, Ordering::Release);
++					conn.datagrams().notify_source(ready.id);
++				}
++				Signal::Cancel(id) => conn.datagrams().remove_source(id),
++			}
++		}
++	}
++
++	pub(crate) fn close(&self) {
++		self.closed.store(true, Ordering::Release);
++		self.queue.lock().unwrap().clear();
++		self.wake.take();
++	}
++
++	fn push(&self, signal: Signal) {
++		let mut queue = self.queue.lock().unwrap();
++		if self.closed.load(Ordering::Acquire) {
++			return;
++		}
++		queue.push(signal);
++		drop(queue);
++		self.wake.wake();
++	}
++}
++
++struct Registration {
++	signals: Arc<SourceSignals>,
++	ready: Arc<Ready>,
++}
++
++impl moq_net::transport::DatagramSourceControl for Registration {
++	fn notify(&self) {
++		if !self.ready.queued.swap(true, Ordering::AcqRel) {
++			self.signals.push(Signal::Ready(self.ready.clone()));
++		}
++	}
++}
++
++impl Drop for Registration {
++	fn drop(&mut self) {
++		self.signals.push(Signal::Cancel(self.ready.id));
++	}
++}
+ 
+ /// Why a datagram could not be sent
+ #[derive(Debug, Error, Clone, PartialEq, Eq)]
+--- a/src/quic/web/session.rs
++++ b/src/quic/web/session.rs
+@@ -1090,6 +1090,30 @@
+ 	fn poll_recv_datagram(&self, waiter: &Waiter) -> Poll<Result<Bytes, Error>> {
+ 		Self::poll_recv_datagram(self, waiter)
+ 	}
++
++	fn datagram_source(
++		&self,
++		source: Box<dyn moq_net::transport::DatagramSource>,
++		options: moq_net::transport::poll::SendOptions<'_, send::Group>,
++	) -> Option<moq_net::transport::DatagramSourceHandle> {
++		let header = self.web().map_or_else(Bytes::new, |web| web.header_datagram.clone());
++		if let Some(policy) = source.schedule() {
++			return self.conn.scheduled_datagram_source(
++				Box::new(DatagramSource { source, header }),
++				kuic::datagram::SourceOptions {
++					fresh_rank: policy.fresh_rank,
++					repair_rank: policy.repair.map(|r| r.rank),
++				},
++			);
++		}
++		self.conn.datagram_source(
++			Box::new(DatagramSource { source, header }),
++			send::Options {
++				group: options.group,
++				priority: options.priority,
++			},
++		)
++	}
+ 	fn max_datagram_size(&self) -> usize {
+ 		Self::max_datagram_size(self)
+ 	}
+@@ -1142,6 +1166,42 @@
+ 		self.conn.poll_stale(waiter, stale).map(|stale| match stale {
+ 			true => moq_net::transport::Liveness::Stale,
+ 			false => moq_net::transport::Liveness::Live,
++		})
++	}
++}
++
++/// Prefix the actual WebTransport session ID; raw QUIC uses an empty prefix.
++struct DatagramSource {
++	source: Box<dyn moq_net::transport::DatagramSource>,
++	header: Bytes,
++}
++
++#[cfg(test)]
++#[path = "source_tests.rs"]
++mod source_tests;
++
++impl kuic::datagram::Source for DatagramSource {
++	fn next_datagram(&mut self, max_size: usize) -> Option<Bytes> {
++		kuic::datagram::ScheduledSource::next_datagram(self, max_size, None).map(|p| p.payload)
++	}
++}
++
++impl kuic::datagram::ScheduledSource for DatagramSource {
++	fn next_datagram(&mut self, max_size: usize, hint: Option<u64>) -> Option<kuic::datagram::Outgoing> {
++		let max = max_size.checked_sub(self.header.len())?;
++		let moq_net::transport::OutgoingDatagram { id, payload } = self.source.next_datagram(max, hint)?;
++		if payload.len() > max {
++			return None;
++		}
++		if self.header.is_empty() {
++			return Some(kuic::datagram::Outgoing { id, payload });
++		}
++		let mut encoded = bytes::BytesMut::with_capacity(self.header.len() + payload.len());
++		encoded.extend_from_slice(&self.header);
++		encoded.extend_from_slice(&payload);
++		Some(kuic::datagram::Outgoing {
++			id,
++			payload: encoded.freeze(),
+ 		})
+ 	}
+ }
+--- /dev/null
++++ b/src/quic/web/source_tests.rs
+@@ -0,0 +1,500 @@
++use super::*;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::ready;
++
++struct Packet {
++	data: kio::Shared<Option<Bytes>>,
++	waiter: kio::Waiter,
++	budget: Arc<AtomicUsize>,
++}
++impl moq_net::transport::DatagramSource for Packet {
++	fn next_datagram(&mut self, max: usize, _: Option<u64>) -> Option<moq_net::transport::OutgoingDatagram> {
++		self.budget.store(max, Ordering::Relaxed);
++		let Poll::Ready(data) = self.data.poll(&self.waiter, |value| {
++			if value.is_some() {
++				Poll::Ready(())
++			} else {
++				Poll::Pending
++			}
++		}) else {
++			return None;
++		};
++		drop(data);
++		self.data
++			.lock()
++			.take()
++			.map(|payload| moq_net::transport::OutgoingDatagram { id: None, payload })
++	}
++}
++
++#[test]
++fn source_prefix_respects_raw_and_nonzero_session_mtu() {
++	use kuic::datagram::Source as _;
++	for id in [None, Some(0), Some(64), Some(16384)] {
++		let mut header = Vec::new();
++		if let Some(id) = id {
++			VarInt::from_u32(id).encode(&mut header);
++		}
++		let budget = Arc::new(AtomicUsize::new(0));
++		let data = kio::Shared::new(Some(Bytes::from_static(b"body")));
++		let mut source = DatagramSource {
++			source: Box::new(Packet {
++				data,
++				waiter: kio::Waiter::noop(),
++				budget: budget.clone(),
++			}),
++			header: header.clone().into(),
++		};
++		let body = source.next_datagram(1200).unwrap();
++		assert_eq!(budget.load(Ordering::Relaxed), 1200 - header.len());
++		assert_eq!(&body[..header.len()], &header);
++		assert_eq!(&body[header.len()..], b"body");
++		assert!(source.next_datagram(1200).is_none());
++	}
++}
++
++#[derive(Clone, Default)]
++struct Latest {
++	state: kio::Shared<Option<moq_net::datagram::Datagram>>,
++	polls: Arc<AtomicUsize>,
++	last: Option<u64>,
++	readers: kio::Shared<usize>,
++	counted: bool,
++}
++impl moq_net::datagram::SourceFactory for Latest {
++	fn subscribe(&self) -> Box<dyn moq_net::datagram::Source> {
++		let mut reader = self.clone();
++		reader.counted = true;
++		*self.readers.lock() += 1;
++		Box::new(reader)
++	}
++}
++impl Drop for Latest {
++	fn drop(&mut self) {
++		if self.counted {
++			*self.readers.lock() -= 1;
++		}
++	}
++}
++impl moq_net::datagram::Source for Latest {
++	fn clone_source(&self) -> Box<dyn moq_net::datagram::Source> {
++		moq_net::datagram::SourceFactory::subscribe(self)
++	}
++	fn poll_datagram(
++		&mut self,
++		waiter: &kio::Waiter,
++		max: usize,
++		_: Option<u64>,
++	) -> Poll<moq_net::Result<Option<moq_net::datagram::Datagram>>> {
++		self.polls.fetch_add(1, Ordering::Relaxed);
++		let state = ready!(self.state.poll(waiter, |value| {
++			if value.as_ref().is_some_and(|v| Some(v.timestamp.value()) != self.last) {
++				Poll::Ready(())
++			} else {
++				Poll::Pending
++			}
++		}));
++		let value = state.clone().unwrap();
++		assert!(value.payload.len() <= max, "1000-byte application datagram must fit");
++		self.last = Some(value.timestamp.value());
++		Poll::Ready(Ok(Some(value)))
++	}
++}
++
++async fn negotiated_pair(
++	alpn: &str,
++) -> (
++	crate::quic::driver::connection::Connection,
++	crate::quic::driver::connection::Connection,
++	[crate::quic::driver::endpoint::Endpoint; 2],
++) {
++	use crate::quic::driver;
++	use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
++	crate::crypto::install_default();
++	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
++	let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
++	params.serial_number = Some(1u64.into());
++	let cert = params.self_signed(&key).unwrap();
++	let mut tls = rustls::ServerConfig::builder()
++		.with_no_client_auth()
++		.with_single_cert(
++			vec![cert.der().clone()],
++			PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
++		)
++		.unwrap();
++	tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
++	let server = driver::endpoint::Endpoint::new(
++		driver::endpoint::Config::default().with_server(driver::server::Config::new(Arc::new(tls))),
++		std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
++	)
++	.unwrap();
++	let mut roots = rustls::RootCertStore::empty();
++	roots.add(cert.der().clone()).unwrap();
++	let mut tls = rustls::ClientConfig::builder()
++		.with_root_certificates(roots)
++		.with_no_client_auth();
++	tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
++	let config = driver::client::Config::new(Arc::new(tls));
++	let client =
++		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
++	let connect = client.connect(&config, server.local_addr(), "localhost").unwrap();
++	let (a, b) = tokio::join!(connect, async {
++		server.accept().await.unwrap().accept().unwrap().await
++	});
++	(a.unwrap(), b.unwrap(), [client, server])
++}
++
++#[tokio::test]
++async fn source_native_publication_wakes_and_releases_all_versions() {
++	tokio::time::timeout(Duration::from_secs(30), async {
++		for name in [
++			"moq-lite-05",
++			"moq-lite-06",
++			"moq-lite-07",
++			"moq-transport-18",
++			"moq-transport-20",
++			"moq-transport-22",
++			"moq-transport-23",
++		] {
++			for web in [false, true] {
++				eprintln!("source matrix: {name} web={web}: QUIC handshake");
++				let version: moq_net::Version = name.parse().unwrap();
++				let (client, server, _endpoints) = negotiated_pair(if web { "h3" } else { version.alpn() }).await;
++				eprintln!("source matrix: {name} web={web}: transport setup");
++				let (client, server) = if web {
++					// Occupy stream 0 so CONNECT has a nonzero session ID.
++					{
++						let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
++						send.write_all(Bytes::from_static(b"pre-connect")).await.unwrap();
++						let (_send, mut recv) = server.accept_bi().await.unwrap();
++						assert_eq!(recv.read_chunk(32).await.unwrap().unwrap(), b"pre-connect".as_slice());
++					}
++					let (client, server) = tokio::join!(
++						Session::connect(
++							client,
++							ConnectRequest::new("https://localhost/".parse::<url::Url>().unwrap())
++								.with_protocol(version.alpn())
++						),
++						async {
++							crate::quic::web::Request::accept(server)
++								.await
++								.unwrap()
++								.respond(ConnectResponse::new(http::StatusCode::OK).with_protocol(version.alpn()))
++								.await
++						},
++					);
++					let client = client.unwrap();
++					assert!(client.web().unwrap().session_id.into_inner() > 0);
++					(client, server.unwrap())
++				} else {
++					(Session::raw(client), Session::raw(server))
++				};
++				let local = crate::origin::spawn();
++				let route = local.route("source", moq_net::origin::RouteOptions::hidden()).unwrap();
++				route.announce().unwrap();
++				let mut producer = route
++					.broadcast()
++					.create_datagrams("packets", Default::default())
++					.unwrap();
++				let source = Arc::new(Latest::default());
++				producer.set_source(source.clone()).unwrap();
++				let remote = crate::origin::spawn();
++				let client_config = moq_net::Client::new()
++					.with_versions(version.into())
++					.with_subscriber(remote.clone());
++				let ((client_session, client_task), (server_session, server_task)) = tokio::join!(
++					async {
++						let (session, driver) = client_config
++							.connect(moq_net::clock::Instant::now(), client)
++							.await
++							.unwrap();
++						(session, tokio::spawn(moq_net::clock::run(driver)))
++					},
++					async {
++						let (session, driver) = moq_net::Server::new()
++							.with_versions(version.into())
++							.with_publisher(&local)
++							.accept(moq_net::clock::Instant::now(), server)
++							.await
++							.unwrap();
++						(session, tokio::spawn(moq_net::clock::run(driver)))
++					},
++				);
++				eprintln!("source matrix: {name} web={web}: MoQ connected");
++				let origin = remote.consume();
++				let broadcast = origin
++					.follow("source", None)
++					.unwrap()
++					.available()
++					.await
++					.unwrap()
++					.unwrap();
++				let mut reader = broadcast.datagrams("packets").unwrap();
++				reader.info().await.unwrap();
++				eprintln!("source matrix: {name} web={web}: subscribed");
++				// Legacy TRACK metadata can hold default demand; lower within positive
++				// priorities to isolate whether the callback pins the previous value.
++				for priority in [20, 5] {
++					reader.set_priority(priority);
++					while producer.priority() != Some(priority) {
++						let seen = producer.priority_changed().await;
++						eprintln!("source matrix: {name} web={web}: priority wanted={priority} seen={seen:?}");
++					}
++				}
++				for key in 1..=3 {
++					*source.state.lock() = Some(moq_net::datagram::Datagram::new(
++						moq_net::Timestamp::unscaled(key),
++						Bytes::from(vec![key as u8; 1000]),
++					));
++					let value = reader.recv().await.unwrap().unwrap();
++					eprintln!("source matrix: {name} web={web}: received {key}");
++					assert_eq!(value.timestamp.value(), key, "{name} web={web}");
++					assert_eq!(value.payload, vec![key as u8; 1000]);
++				}
++				if web {
++					producer.clone().finish();
++					assert!(reader.recv().await.unwrap().is_none(), "{name}: clean finish");
++				}
++				drop(reader);
++				drop(broadcast);
++				// Cancellation releases both the serving reader and the callback reader.
++				while producer.priority().is_some() {
++					producer.priority_changed().await;
++				}
++				drop(
++					source
++						.readers
++						.wait(|count| if **count == 0 { Poll::Ready(()) } else { Poll::Pending })
++						.await,
++				);
++				eprintln!("source matrix: {name} web={web}: released");
++				let polls = source.polls.load(Ordering::Relaxed);
++				*source.state.lock() = Some(moq_net::datagram::Datagram::new(
++					moq_net::Timestamp::unscaled(4),
++					b"late".as_slice(),
++				));
++				tokio::task::yield_now().await;
++				assert_eq!(source.polls.load(Ordering::Relaxed), polls);
++				drop(client_session);
++				drop(server_session);
++				client_task.abort();
++				server_task.abort();
++			}
++		}
++	})
++	.await
++	.expect("source matrix timeout");
++}
++
++#[tokio::test]
++async fn source_registration_idle_wake_last_drop_and_close() {
++	use moq_net::transport::poll::Session as _;
++	struct Owned {
++		packet: Packet,
++		dropped: kio::Shared<bool>,
++	}
++	impl Drop for Owned {
++		fn drop(&mut self) {
++			*self.dropped.lock() = true;
++		}
++	}
++	impl moq_net::transport::DatagramSource for Owned {
++		fn next_datagram(&mut self, max: usize, hint: Option<u64>) -> Option<moq_net::transport::OutgoingDatagram> {
++			self.packet.next_datagram(max, hint)
++		}
++	}
++	tokio::time::timeout(Duration::from_secs(5), async {
++		for close in [false, true] {
++			let (client, server, _endpoints) = negotiated_pair("moqt-23").await;
++			let client = Session::raw(client);
++			let server = Session::raw(server);
++			let data = kio::Shared::new(None);
++			let dropped = kio::Shared::new(false);
++			let handle = client
++				.datagram_source(
++					Box::new(Owned {
++						packet: Packet {
++							data: data.clone(),
++							waiter: kio::Waiter::noop(),
++							budget: Arc::new(AtomicUsize::new(0)),
++						},
++						dropped: dropped.clone(),
++					}),
++					Default::default(),
++				)
++				.unwrap();
++			let retained = handle.clone();
++			drop(handle);
++			assert!(!*dropped.read());
++			for _ in 0..2 {
++				*data.lock() = Some(Bytes::from_static(b"wake"));
++				for _ in 0..1000 {
++					retained.notify();
++				}
++				assert_eq!(server.recv_datagram().await.unwrap(), b"wake".as_slice());
++			}
++			if close {
++				client.close(0, "test");
++			} else {
++				drop(retained);
++			}
++			drop(
++				dropped
++					.wait(|done| if **done { Poll::Ready(()) } else { Poll::Pending })
++					.await,
++			);
++		}
++	})
++	.await
++	.expect("registration cleanup");
++}
++
++struct RelayLink {
++	_sessions: [moq_net::Session; 2],
++	tasks: [tokio::task::AbortHandle; 2],
++	_endpoints: [crate::quic::driver::endpoint::Endpoint; 2],
++}
++
++impl Drop for RelayLink {
++	fn drop(&mut self) {
++		for task in &self.tasks {
++			task.abort();
++		}
++	}
++}
++
++async fn relay_link(
++	publisher: &moq_net::origin::Producer,
++	subscriber: &moq_net::origin::Producer,
++	name: &str,
++	web: bool,
++) -> RelayLink {
++	let version: moq_net::Version = name.parse().unwrap();
++	let (client, server, endpoints) = negotiated_pair(if web { "h3" } else { version.alpn() }).await;
++	let (client, server) = if web {
++		let (client, server) = tokio::join!(
++			Session::connect(
++				client,
++				ConnectRequest::new("https://localhost/".parse::<url::Url>().unwrap()).with_protocol(version.alpn())
++			),
++			async {
++				crate::quic::web::Request::accept(server)
++					.await
++					.unwrap()
++					.respond(ConnectResponse::new(http::StatusCode::OK).with_protocol(version.alpn()))
++					.await
++			},
++		);
++		(client.unwrap(), server.unwrap())
++	} else {
++		(Session::raw(client), Session::raw(server))
++	};
++	let ((a, a_task), (b, b_task)) = tokio::join!(
++		async {
++			let (session, driver) = moq_net::Client::new()
++				.with_versions(version.into())
++				.with_subscriber(subscriber.clone().with_link(moq_net::origin::Link::Peer))
++				.connect(moq_net::clock::Instant::now(), client)
++				.await
++				.unwrap();
++			(session, tokio::spawn(moq_net::clock::run(driver)).abort_handle())
++		},
++		async {
++			let (session, driver) = moq_net::Server::new()
++				.with_versions(version.into())
++				.with_publisher(publisher.consume().with_hidden(true))
++				.accept(moq_net::clock::Instant::now(), server)
++				.await
++				.unwrap();
++			(session, tokio::spawn(moq_net::clock::run(driver)).abort_handle())
++		},
++	);
++	RelayLink {
++		_sessions: [a, b],
++		tasks: [a_task, b_task],
++		_endpoints: endpoints,
++	}
++}
++
++#[tokio::test]
++async fn buffered_relay_native_mixed_versions_preserve_payloads_and_legacy_keys() {
++	const VERSIONS: [&str; 7] = [
++		"moq-lite-05",
++		"moq-lite-06",
++		"moq-lite-07",
++		"moq-transport-18",
++		"moq-transport-20",
++		"moq-transport-22",
++		"moq-transport-23",
++	];
++	tokio::time::timeout(Duration::from_secs(60), async {
++		for upstream in VERSIONS {
++			for downstream in VERSIONS {
++				// The baseline IETF publisher has no datagram-only fallback for a
++				// lite-07 upstream. Keep that separate from the egress callback matrix.
++				if upstream == "moq-lite-07" && downstream.starts_with("moq-transport-") {
++					continue;
++				}
++				eprintln!("buffered relay: {upstream} -> {downstream}: start");
++				let local = crate::origin::spawn();
++				let mut config = moq_net::origin::Config::default();
++				config.proxy = true;
++				let relay = crate::origin::spawn_config(config);
++				let remote = crate::origin::spawn();
++				let route = local.route("relay", moq_net::origin::RouteOptions::hidden()).unwrap();
++				route.announce().unwrap();
++				let mut producer = route.broadcast().create_datagrams("audio", Default::default()).unwrap();
++				let _up = relay_link(&local, &relay, upstream, false).await;
++				eprintln!("buffered relay: upstream connected");
++				let _down = relay_link(&relay, &remote, downstream, true).await;
++				eprintln!("buffered relay: downstream connected");
++				let broadcast = remote
++					.consume()
++					.follow("relay", None)
++					.unwrap()
++					.available()
++					.await
++					.unwrap()
++					.unwrap();
++				eprintln!("buffered relay: broadcast resolved");
++				let mut reader = broadcast.datagrams("audio").unwrap();
++				reader.set_priority(20);
++				reader.info().await.unwrap();
++				eprintln!("buffered relay: info received");
++				while producer.priority() != Some(20) {
++					producer.priority_changed().await;
++				}
++				eprintln!("buffered relay: {upstream} -> {downstream}");
++				// A buffered packet too large for the native path must not park
++				// the source permanently or terminate this subscription.
++				producer
++					.write(moq_net::datagram::Datagram::new(
++						moq_net::Timestamp::unscaled(100),
++						vec![0; 3000],
++					))
++					.unwrap();
++				for key in 101..=103u64 {
++					producer
++						.write(moq_net::datagram::Datagram::new(
++							moq_net::Timestamp::unscaled(key),
++							vec![key as u8; 1000],
++						))
++						.unwrap();
++					let value = reader.recv().await.unwrap().unwrap();
++					assert_eq!(value.payload, vec![key as u8; 1000], "{upstream} -> {downstream}");
++					// Legacy scale-less packets reconstruct their key from sequence.
++					assert_eq!(value.timestamp.value(), key, "{upstream} -> {downstream}");
++				}
++				producer.clone().finish();
++				assert!(reader.recv().await.unwrap().is_none(), "{upstream} -> {downstream}");
++				drop(reader);
++				drop(broadcast);
++				while producer.priority().is_some() {
++					producer.priority_changed().await;
++				}
++			}
++		}
++	})
++	.await
++	.expect("buffered relay matrix");
++}

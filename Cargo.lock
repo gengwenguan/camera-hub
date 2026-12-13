@@ -488,6 +488,7 @@ dependencies = [
  "http-body-util",
  "instant-acme",
  "ipnet",
+ "kio 0.7.2",
  "libadb",
  "libc",
  "moq-loc",
@@ -2144,8 +2145,6 @@ dependencies = [
 [[package]]
 name = "kuic"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bb8d311e767102e5beac69352a1cc53720cd2a8cb3adaf8c1f005e803f0df96"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -2510,8 +2509,6 @@ dependencies = [
 [[package]]
 name = "moq-net"
 version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1262337bb76da810b55b11acffaa31389eae5aed08a8d455db7fd8f4de58cda3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -2533,8 +2530,6 @@ dependencies = [
 [[package]]
 name = "moq-tokio"
 version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27f8a840b026e33ba512d131a0bf061208c2188753163c6888bb4c1e688c5a90"
 dependencies = [
  "bytes",
  "dns-lookup",

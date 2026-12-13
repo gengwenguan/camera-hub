@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
 import "./patch-moq.mjs";
+import {relayDatagramBuffer} from "./relay-datagram-buffer.mjs";
 
 const root = path.resolve("..");
 const output = path.join(root, "web");
@@ -29,6 +30,7 @@ await Promise.all(
 
 await build({
   entryPoints: ["relay-moq.mjs"],
+  plugins: [relayDatagramBuffer],
   outfile: path.join(output, "generated", "relay-moq.js"),
   bundle: true,
   format: "esm",

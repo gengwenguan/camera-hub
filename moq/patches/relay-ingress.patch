@@ -1,0 +1,36 @@
+--- a/src/model/datagram.rs
++++ b/src/model/datagram.rs
+@@ -202,6 +202,8 @@
+ 
+ #[derive(Default)]
+ struct State {
++	// Local application opt-in for bursty media. Never set from peer metadata.
++	receive_buffer: Option<(usize, usize)>,
+ 	// `None` while a request waits for a handler to accept it.
+ 	info: Option<Info>,
+ 	source: Option<Arc<dyn SourceFactory>>,
+@@ -232,7 +234,8 @@
+ 
+ 	fn push(&mut self, stored: Stored) {
+ 		self.bytes += stored.datagram.payload.len();
+-		while self.buffer.len() >= MAX_BUFFERED || (!self.buffer.is_empty() && self.bytes > MAX_BUFFERED_BYTES) {
++		let (packets, bytes) = self.receive_buffer.unwrap_or((MAX_BUFFERED, MAX_BUFFERED_BYTES));
++		while self.buffer.len() >= packets || (!self.buffer.is_empty() && self.bytes > bytes) {
+ 			let dropped = self.buffer.pop_front().expect("not empty");
+ 			self.bytes -= dropped.datagram.payload.len();
+ 			self.offset += 1;
+@@ -662,6 +665,14 @@
+ type Delivered = (Datagram, Option<u64>);
+ 
+ impl Consumer {
++	/// Raise this shared track's local ingress buffer, capped at 1024 packets /
++	/// 1 MiB. Existing defaults remain the minimum. Call before awaiting data.
++	pub fn reserve_receive_buffer(&self, packets: usize, bytes: usize) {
++		let mut state = self.state.lock();
++		let (old_packets,old_bytes) = state.receive_buffer.unwrap_or((MAX_BUFFERED,MAX_BUFFERED_BYTES));
++		state.receive_buffer = Some((old_packets.max(packets.min(1024)),old_bytes.max(bytes.min(1024*1024))));
++	}
++
+ 	/// Join a live track, or `None` once it ended.
+ 	fn join(name: Arc<str>, state: &kio::Shared<State>, stats: stats::Scope, priority: Option<i8>) -> Option<Self> {
+ 		let mut guard = state.lock();

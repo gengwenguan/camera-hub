@@ -22,7 +22,7 @@ function packet(kind) {
     out.set(meta, 4); out.set(sample[kind], 4+meta.length);
     return out;
 }
-export async function open({signal, url, namespace, ticket}) {
+export async function open({signal, url, namespace, ticket, datagrams=false}) {
     if (url.origin !== "https://relay.test:4443" || namespace !== "room-media" || url.search || ticket.length !== 64) {
         throw new Error("incorrect connection inputs");
     }
@@ -33,6 +33,7 @@ export async function open({signal, url, namespace, ticket}) {
         await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once:true}));
     }
     return {
+        datagrams,
         async read(kind, request, accept) {
             state.reads.push(kind);
             try {
@@ -47,7 +48,7 @@ export async function open({signal, url, namespace, ticket}) {
 """
 
 
-def start(browser, blocked):
+def start(browser, blocked, datagrams=False):
     page = browser.new_page(viewport={"width": 450, "height": 800})
     page.add_init_script(FIXTURE.replace("__IDR__", IDR))
     page.add_init_script("window.viewerTest = " + json.dumps(
@@ -59,11 +60,13 @@ def start(browser, blocked):
         path = urlparse(route.request.url).path
         if path.endswith("/status"):
             route.fulfill(json={"connected": True, "instanceId": "phone", "videoSupported": True,
-                               "audioSupported": True, "mediaMoqSupported": True, "globalActionsSupported": True})
+                               "audioSupported": True, "mediaMoqSupported": True, "mediaDatagramSupported":datagrams,
+                               "globalActionsSupported": True})
         elif path.endswith("/media/ticket"):
             tickets.append(route.request.method)
             route.fulfill(json={"instanceId": "phone", "port": 4443, "namespace": "room-media",
-                               "path": "/api/v1/remote-control/media/moq", "ticket": "b" * 64})
+                               "path": "/api/v1/remote-control/media/moq", "ticket": "b" * 64,
+                               "mediaDatagramSupported":datagrams})
         elif path.endswith("/actions/global"):
             actions.append(route.request.post_data_json)
             route.fulfill(json={"status": "completed"})
@@ -117,6 +120,21 @@ def audio_stays_on_moq_when_video_stalls(browser):
     assert not errors, errors
     page.close()
 
+def datagram_selection_and_old_phone_capability(browser):
+    page,errors,tickets,_=start(browser,blocked=False,datagrams=True)
+    page.locator("#openPanel").click()
+    page.locator("#mediaTransport").select_option("datagram")
+    expect(page.locator("#videoTransportStatus")).to_have_text("MoQ Datagram")
+    page.locator("#sound").click()
+    expect(page.locator("#audioTransportStatus")).to_have_text("MoQ Datagram")
+    assert tickets==["POST"] and page.evaluate("viewerTest.opens")==1
+    assert not errors,errors
+    page.close()
+    page,errors,_,_=start(browser,blocked=False)
+    assert page.locator('#mediaTransport option[value="datagram"]').evaluate("(option)=>option.disabled")
+    assert not errors,errors
+    page.close()
+
 
 if __name__ == "__main__":
     with sync_playwright() as p:
@@ -126,6 +144,8 @@ if __name__ == "__main__":
         )
         blocked_udp_falls_back_without_blocking_home(browser)
         audio_stays_on_moq_when_video_stalls(browser)
+        datagram_selection_and_old_phone_capability(browser)
         browser.close()
     print("PASS blocked_udp_falls_back_without_blocking_home")
     print("PASS audio_stays_on_moq_when_video_stalls")
+    print("PASS datagram_selection_and_old_phone_capability")

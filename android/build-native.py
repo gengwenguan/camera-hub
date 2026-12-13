@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
+subprocess.run(["python3", str(ROOT / "moq/prepare-deps.py")], check=True)
 CACHE = Path(os.environ.get("CAMERA_HUB_ANDROID_CACHE", Path.home() / ".cache/camera-hub-android"))
 SDK = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
 NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/28.2.13676358"))

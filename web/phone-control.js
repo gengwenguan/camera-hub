@@ -191,6 +191,7 @@ function releaseIdleMoq(s) {
 function getMoq(s) {
     if (!s.moq) {
         const abort = new AbortController();
+        const datagrams = $("mediaTransport").value === "datagram";
         const promise = (async () => {
             const module = await import("/generated/relay-moq.js");
             const ticket = await (await request(s, "/media/ticket", { method: "POST" }, abort.signal)).json();
@@ -202,7 +203,14 @@ function getMoq(s) {
             const url = new URL(location.origin);
             url.port = String(ticket.port);
             url.pathname = ticket.path;
-            return module.open({ url, namespace: ticket.namespace, ticket: ticket.ticket, signal: abort.signal });
+            if (datagrams && !ticket.mediaDatagramSupported) throw new Error("设备不支持媒体 Datagram");
+            let lastKey = -Infinity;
+            const requestKey = () => {
+                if (performance.now() - lastKey < 150) return;
+                lastKey = performance.now();
+                void request(s, "/media/keyframe", {method:"POST"}, abort.signal).catch(() => {});
+            };
+            return module.open({ url, namespace: ticket.namespace, ticket: ticket.ticket, signal: abort.signal, datagrams, requestKey });
         })();
         s.moq = { abort, promise };
     }
@@ -261,7 +269,7 @@ async function untilAbort(task, signal) {
 async function readMedia(s, media, kind, accept, gap, fallback) {
     const signal = media.abort.signal, indicator = $(`${kind}TransportStatus`);
     signal.throwIfAborted();
-    const tryMoq = $("mediaTransport").value === "moq" && supportedMoq && s.capabilities.mediaMoqSupported;
+    const tryMoq = ["moq","datagram"].includes($("mediaTransport").value) && supportedMoq && s.capabilities.mediaMoqSupported;
     let backedOff = false;
     if (tryMoq) {
         const attempt = new AbortController();
@@ -279,7 +287,7 @@ async function readMedia(s, media, kind, accept, gap, fallback) {
             await untilAbort(viewer.read(kind, attempt.signal, async packet => {
                 attempt.signal.throwIfAborted();
                 arm();
-                indicator.textContent = "MoQ";
+                indicator.textContent = viewer.datagrams ? "MoQ Datagram" : "MoQ";
                 await accept(packet, packet.byteLength);
             }, gap), attempt.signal);
             throw new Error("MoQ 媒体已结束");
@@ -557,6 +565,8 @@ async function connect({ token, room }) {
         s.instanceId = capabilities.instanceId;
         updateActions();
         $("mediaTransport").options[1].disabled = !supportedMoq || !capabilities.mediaMoqSupported;
+        $("mediaTransport").options[2].disabled = !supportedMoq || !capabilities.mediaDatagramSupported;
+        if ($("mediaTransport").value === "datagram" && $("mediaTransport").options[2].disabled) $("mediaTransport").value = "https";
         if ($("mediaTransport").options[1].disabled) $("mediaTransport").value = "https";
         $("connectForm").hidden = true;
         $("credentialHint").hidden = true;
