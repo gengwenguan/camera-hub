@@ -1,0 +1,31 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Hub motion reference</title><style>*{box-sizing:border-box}html,body,canvas{width:100%;height:100%;margin:0;padding:0;overflow:hidden;display:block;background:#13222c}</style>
+<canvas id="pattern" width="720" height="1280"></canvas><script>
+const cv=document.getElementById("pattern"),ctx=cv.getContext("2d",{alpha:false}),zero=performance.now();
+const accent=["#ce8957","#607b99","#39908b","#865780"],title=["NORTH / 01","EAST / 02","SOUTH / 03","WEST / 04"];
+let step=-1,count=0,last=zero,missed=0;
+function box(x,y,w,h,c){ctx.fillStyle=c;ctx.fillRect(x,y,w,h)}
+function label(t,x,y,size){ctx.fillStyle="white";ctx.font=size+"px sans-serif";ctx.fillText(t,x,y)}
+function draw(t){
+  const tick=Math.floor((t-zero)*30/1000);
+  if(tick!==step){
+    if(step>=0)missed+=Math.max(0,tick-step-1);
+    step=tick;++count;const f=(tick%120+120)%120;
+    box(0,0,720,1280,"#13222c");
+    for(let i=-2;i<10;i++){
+      const idx=(i+16-Math.floor(f/30))&3,y=162+i*144-(f%30)*144/30;
+      box(20,y,680,128,idx%2?"#284053":"#304952");box(38,y+18,84,84,accent[idx]);
+      label(title[idx],148,y+48,31);box(148,y+70,215+idx*48,7,"#9eb7bb");box(148,y+88,320-idx*30,5,"#7797a7");
+    }
+    box(0,0,720,132,"#111c24");label("MI6  /  MOTION REFERENCE",24,51,29);box(24,92,672,8,"#54636c");
+    box(24+f*645/120,75,26,40,"#efc47d");box(0,1170,720,110,"#13222c");
+    for(let i=0;i<7;i++)box(28+i*63,1197,46,46,(f>>i)&1?"white":"#314955");label(String(f),570,1235,42);
+  }
+  if(t-last>=4000){
+    fetch("/tick",{method:"POST",body:JSON.stringify({fps:1000*count/(t-last),missed,visible:!document.hidden,width:innerWidth,height:innerHeight})}).catch(()=>{});
+    last=t;count=missed=0;
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script></html>

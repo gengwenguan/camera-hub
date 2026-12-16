@@ -1,8 +1,10 @@
 mod clock;
 mod datagrams;
 mod drag;
+mod evaluation;
 mod guide;
 mod media;
+mod media_catalog;
 mod moq;
 mod network;
 mod snapshot;
@@ -56,6 +58,16 @@ pub async fn start(
         .local_addr()
         .context("missing device socket address")?
         .port();
+    service.eval_bind = SocketAddr::new(bind.ip(), config.remote_control_eval_port);
+    service.eval_target = evaluation::local_target(bind.ip(), service.device_port);
+    let saved = service.registry.lock().unwrap().rooms.iter()
+        .find(|(_, room)| room.evaluation).map(|(id, _)| id.clone());
+    if let Some(id) = saved {
+        // Failure to bind an optional test port must not disable ordinary rooms.
+        if let Err(err) = service.enable_eval(&id) {
+            tracing::warn!(reason = err.1, "evaluation port unavailable");
+        }
+    }
     let service = Arc::new(service);
     tracing::info!(bind = ?listener.local_addr(), "remote control MoQT draft 22 started");
     let task = tokio::spawn(moq::serve(listener, service.clone()));
@@ -71,6 +83,9 @@ struct RemoteControlService {
     device_port: u16,
     contract: guide::Contract,
     viewers: viewer::Tickets,
+    eval_bind: SocketAddr,
+    eval_target: SocketAddr,
+    lab: Mutex<Option<evaluation::Lab>>,
 }
 
 struct RoomManagement {
@@ -86,6 +101,8 @@ struct Registry {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Room {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    evaluation: bool,
     device_id: String,
     device_hash: TokenHash,
     controller_hash: TokenHash,
@@ -97,12 +114,16 @@ struct Room {
 
 struct Admission {
     room: String,
+    evaluation: bool,
+    eval_addr: Option<SocketAddr>,
     hash: TokenHash,
     generation: u64,
 }
 
 struct Link {
     instance: String,
+    eval_repair: bool,
+    eval_addr: Option<SocketAddr>,
     actions: ActionCapabilities,
     close: watch::Sender<bool>,
     slot: Arc<Semaphore>,
@@ -131,6 +152,8 @@ struct DeviceReply {
 
 #[derive(Clone)]
 struct ActionCapabilities {
+    adaptive_video: bool,
+    eval_repair: bool,
     tap: bool,
     swipe: bool,
     global: bool,
@@ -143,6 +166,8 @@ impl ActionCapabilities {
             |name: &str| actions.map_or(name == "tap", |actions| actions.iter().any(|a| a == name));
         Self {
             tap: supports("tap"),
+            adaptive_video: supports("adaptiveVideoBitrate"),
+            eval_repair: supports("evaluationRepair"),
             swipe: supports("swipe"),
             global: supports("global"),
         }
@@ -161,6 +186,8 @@ impl ActionCapabilities {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NewRoom {
+    #[serde(default)]
+    evaluation: bool,
     room_id: String,
     device_id: String,
 }
@@ -168,6 +195,8 @@ struct NewRoom {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RoomStatus<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    evaluation: bool,
     room_id: &'a str,
     device_id: &'a str,
     connected: bool,
@@ -193,6 +222,7 @@ impl Room {
     fn status<'a>(&'a self, room_id: &'a str) -> RoomStatus<'a> {
         let api_base = format!("/api/v1/remote-control/rooms/{room_id}");
         RoomStatus {
+            evaluation: self.evaluation,
             room_id,
             device_id: &self.device_id,
             connected: self.link.is_some(),
@@ -200,9 +230,7 @@ impl Room {
             swipe_supported: self.link.as_ref().is_some_and(|link| link.actions.swipe),
             global_actions_supported: self.link.as_ref().is_some_and(|link| link.actions.global),
             video_clock_supported: self.link.as_ref().is_some_and(|link| link.clock.is_some()),
-            media_moq_supported: self.link.as_ref().is_some_and(|link| {
-                link.media.has(media::Kind::Video) || link.media.has(media::Kind::Audio)
-            }),
+            media_moq_supported: self.link.is_some(),
             media_datagram_supported: self.link.as_ref().is_some_and(|link|link.media.supports_packets()),
             drag_datagram_supported: self.link.as_ref().is_some_and(|link| link.drag.is_some()),
             snapshot_supported: self
@@ -242,6 +270,9 @@ impl RemoteControlService {
         );
         Ok(Self {
             path,
+            eval_bind: "127.0.0.1:0".parse().unwrap(),
+            eval_target: "127.0.0.1:0".parse().unwrap(),
+            lab: Mutex::default(),
             device_port: 0,
             viewers: viewer::Tickets::default(),
             contract: guide::Contract::load()?,
@@ -267,6 +298,8 @@ impl RemoteControlService {
                 require_admin,
             ));
         Router::new()
+            .route("/api/v1/remote-control/rooms/{room}/evaluation", get(evaluation::status).post(evaluation::reserve))
+            .route("/api/v1/remote-control/rooms/{room}/evaluation/{run}", post(evaluation::begin).delete(evaluation::finish))
             .route("/api/v1/remote-control/rooms/{room}/status", get(status))
             .route(
                 "/api/v1/remote-control/rooms/{room}/media/ticket",
@@ -333,14 +366,17 @@ impl RemoteControlService {
         }
         let hash = token_hash(token);
         let mut registry = self.registry.lock().unwrap();
-        let (room, _) = registry
+        let (room, entry) = registry
             .rooms
             .iter()
             .find(|(_, room)| constant_time_eq(&room.device_hash, &hash))?;
         let room = room.clone();
+        let evaluation = entry.evaluation;
         registry.next_generation += 1;
         Some(Admission {
             room,
+            evaluation,
+            eval_addr:None,
             hash,
             generation: registry.next_generation,
         })
@@ -354,6 +390,7 @@ impl RemoteControlService {
         if who.generation <= room.last_ready || !constant_time_eq(&room.device_hash, &who.hash) {
             return false;
         }
+        if let Some(addr)=who.eval_addr && !self.eval_device_ready(&who.room,addr){return false}
         room.last_ready = who.generation;
         if let Some(old) = room.link.replace(link) {
             old.close.send_replace(true);
@@ -496,10 +533,14 @@ async fn create_room(
     if registry.rooms.len() >= MAX_ROOMS {
         return Err(ApiError(StatusCode::CONFLICT, "room_limit_reached"));
     }
+    if request.evaluation && registry.rooms.values().any(|r| r.evaluation) {
+        return Err(ApiError(StatusCode::CONFLICT, "evaluation_room_exists"));
+    }
     let mut rooms = registry.rooms.clone();
     rooms.insert(
         request.room_id.clone(),
         Room {
+            evaluation: request.evaluation,
             device_id: request.device_id.clone(),
             device_hash,
             controller_hash,
@@ -507,13 +548,18 @@ async fn create_room(
             link: None,
         },
     );
-    service.persist(&rooms)?;
+    let port = if request.evaluation { service.enable_eval(&request.room_id)? } else { service.device_port };
+    if let Err(error) = service.persist(&rooms) {
+        if request.evaluation { service.lab.lock().unwrap().take(); }
+        return Err(error);
+    }
     registry.rooms = rooms;
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "roomId": request.room_id,
             "deviceId": request.device_id,
+            "devicePort": port,
             "deviceToken": device_token,
             "controllerToken": controller_token,
         })),
@@ -524,6 +570,7 @@ async fn list_rooms(State(service): State<Arc<RemoteControlService>>) -> Json<Va
     let registry = service.registry.lock().unwrap();
     Json(json!({
         "devicePort": service.device_port,
+        "evaluationPort": service.lab.lock().unwrap().as_ref().map(|lab| lab.port),
         "rooms": registry.rooms.iter().map(|(id, room)| room.status(id)).collect::<Vec<_>>()
     }))
 }
@@ -539,6 +586,7 @@ async fn delete_room(
         .ok_or(ApiError(StatusCode::NOT_FOUND, "room_not_found"))?;
     service.persist(&rooms)?;
     registry.rooms = rooms;
+    if room.evaluation { service.lab.lock().unwrap().take(); }
     if let Some(link) = room.link {
         link.close.send_replace(true);
     }

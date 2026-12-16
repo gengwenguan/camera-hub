@@ -262,7 +262,7 @@ async fn contract_tracks_ready_capabilities_replacement_and_disconnect() {
     let bare = document(&hub, "live", &tokens.controller_token).await;
     assert_eq!(
         path_set(&bare),
-        DISCOVERY.into_iter().chain(["/actions/tap"]).collect()
+        DISCOVERY.into_iter().chain(["/actions/tap", "/media/ticket"]).collect()
     );
     assert_eq!(bare["x-room-context"]["instanceId"], "bare-instance");
     assert!(bare["components"]["responses"].get("MediaStream").is_none());

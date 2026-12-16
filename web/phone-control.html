@@ -71,7 +71,9 @@
             <p class="hint" id="credentialHint">填写控制端令牌，或打开手机提供的完整控制链接。</p>
             <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
             <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
-            <p class="hint">MoQ 无法播放时自动回退 HTTPS。此选项只影响音视频。</p>
+            <p class="hint">MoQ 会优先使用所选传输；当前来源不支持时尝试另一种 MoQ 传输。主画面或主音频播放失败时可自动回退 HTTPS。</p>
+            <label class="setting-row" for="videoSource" hidden><span>视频来源</span><select id="videoSource"></select></label>
+            <label class="setting-row" for="audioSource" hidden><span>音频来源</span><select id="audioSource"></select></label>
             <div class="setting-row"><span>播放声音</span><button id="sound" class="secondary-button" type="button" disabled aria-pressed="false">开启声音</button></div>
             <p id="audioStatus" class="hint"></p>
             <div class="quick-actions">
@@ -82,6 +84,7 @@
             </div>
             <p id="fullscreenHint" class="hint"></p>
             <p id="gestureHint" class="hint">点击或滑动画面可操作，滑动在松手后执行。按钮按手机能力启用。</p>
+            <button type="button" class="secondary-button" id="evaluationEntry">弱网评测</button>
         </section>
         <section id="statusPanel" role="tabpanel" aria-labelledby="statusTab" hidden>
             <dl class="status-grid">

@@ -228,6 +228,7 @@ fn phone_control_path(path: &str) -> bool {
     matches!(
         path,
         "/phone-control" | "/phone-control.js" | "/phone-control.css" | "/phone-stream.js" | "/generated/relay-moq.js"
+        | "/phone-evaluation" | "/phone-evaluation.js"
     )
 }
 

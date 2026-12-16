@@ -2,6 +2,13 @@
 
 从仓库根目录执行。测试运行日志、截图和临时数据放在仓库外，不提交实际设备配置、模型或录像。
 
+用有 Playwright 的 Python 和本机 Chrome 验证弱网评测（真实 UDP/QUIC、临时 HTTPS 房间）：
+
+```sh
+CAMERA_HUB_BROWSER_PYTHON=/path/to/python-with-playwright \
+  cargo +1.95.0 test --locked --features remote-control weaknet_ -- --include-ignored
+```
+
 Hub 网页持续拖动的双跳验证（使用本机 Chromium、临时房间和模拟手机）：
 
 ```sh

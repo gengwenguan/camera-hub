@@ -1209,11 +1209,13 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
                             <label><span>设备 ID</span><input name="deviceId" placeholder="例如 phone-01" maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
                         </div>
                         <p><small>用英文字母、数字、下划线或连字符。</small></p>
+                        <label><input id="createEvaluationRoom" type="checkbox"> 弱网评测专用房间（全 Hub 限一个）</label>
                         <button type="submit" class="button primary" id="createRemoteRoom">创建并领取令牌</button>
                     </form>
                 </details>
                 <div id="remoteRoomCredentials" hidden>
                     <h3 id="remoteRoomCreated"></h3>
+                    <p id="createdDeviceAddress"></p>
                     <p>令牌只在创建时显示。关闭此处或离开页面前，请先保存。</p>
                     <div class="ddns-config-grid">
                         <label><span>设备令牌</span><span class="device-certificate-field"><input id="remoteDeviceToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteDeviceToken" aria-label="复制设备令牌">复制</button></span></label>

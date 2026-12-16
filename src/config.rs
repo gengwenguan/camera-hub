@@ -45,6 +45,9 @@ pub struct Config {
     /// Optional UDP listener for outbound phone connections using MoQT draft 22.
     #[arg(long, env = "CAMERA_HUB_REMOTE_CONTROL_BIND")]
     pub remote_control_bind: Option<SocketAddr>,
+    /// One shared public UDP port for both evaluation hops. Bound only for a dedicated evaluation room.
+    #[arg(long, env = "CAMERA_HUB_REMOTE_CONTROL_EVAL_PORT", default_value_t = 4444)]
+    pub remote_control_eval_port: u16,
 
     /// Additional trusted client network CIDRs, e.g. the room admin VPN subnet.
     #[cfg(feature = "remote-control")]

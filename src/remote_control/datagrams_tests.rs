@@ -124,7 +124,8 @@ async fn viewer_packets(
         .unwrap()
         .unwrap()
         .unwrap();
-    let v = b.datagrams("video-datagram").unwrap();
+    let catalog = next_catalog(&mut read_catalog(&b).await).await;
+    let v = b.datagrams(catalog_track(&catalog, "video", "datagram")).unwrap();
     v.reserve_receive_buffer(512, 512 * 1024);
     tokio::time::timeout(WAIT, v.info()).await.unwrap().unwrap();
     (conn, incoming, v)
@@ -136,7 +137,7 @@ async fn browser_receives_a_partial_frame_through_the_real_hub_before_upstream_f
     use tokio::io::{AsyncBufReadExt, BufReader};
     let hub = Hub::start().await;
     let tokens = hub.create("packets").await;
-    let (_phone, mut video, feed, mut audio) = publishing_datagrams(&hub, "packets", &tokens).await;
+    let (mut phone, mut video, feed, mut audio) = publishing_datagrams(&hub, "packets", &tokens).await;
     let mut child =
         tokio::process::Command::new(std::env::var_os("CAMERA_HUB_BROWSER_PYTHON").unwrap())
             .arg(concat!(
@@ -180,6 +181,27 @@ async fn browser_receives_a_partial_frame_through_the_real_hub_before_upstream_f
             packet("phone", 1_010_000, OPUS),
         ))
         .unwrap();
+    async fn phase(lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>, name: &str) {
+        assert_eq!(tokio::time::timeout(WAIT, lines.next_line()).await.unwrap().unwrap().as_deref(), Some(name));
+    }
+    phase(&mut output, "INITIAL_MEDIA").await;
+    let mut update = json!({});
+    let video_track = json!({"name":"video-datagram","packaging":"ai-control.screen.fragments.v1"});
+    add_media(&mut update, vec![video_track.clone()]);
+    send(&mut phone._catalog, 1, &update);
+    phase(&mut output, "AUDIO_REMOVED").await;
+    demand_packet(&mut audio, false).await;
+    assert!(video.priority().is_some());
+
+    let mut reliable_audio = phone._route.broadcast().create_track("room-speakers",
+        track::Info::default().with_timescale(Timescale::MICRO)
+            .with_max_age(Duration::from_millis(250))).unwrap();
+    add_media(&mut update, vec![video_track, json!({"name":"room-speakers","packaging":"ai-control.audio.v1","codec":"opus"})]);
+    update["media"][1]["sourceId"] = "audio".into();
+    send(&mut phone._catalog, 2, &update);
+    demand(&reliable_audio, true).await;
+    reliable_audio.write_frame(frame(1_100_000, &packet("phone", 1_100_000, OPUS))).unwrap();
+    feed.queue.lock().extend(fragments(2, 1_120_000, &packet("phone", 1_120_000, IDR)));
     assert!(
         tokio::time::timeout(Duration::from_secs(12), child.wait())
             .await
@@ -190,7 +212,7 @@ async fn browser_receives_a_partial_frame_through_the_real_hub_before_upstream_f
     let report = output.next_line().await.unwrap().unwrap();
     assert_eq!(
         report,
-        "PASS 81920-byte frame and Opus arrived over two Datagram hops"
+        "PASS 81920-byte frame, live audio replacement and uninterrupted Datagram video"
     );
     demand_packet(&mut video, false).await;
     demand_packet(&mut audio, false).await;
@@ -242,7 +264,8 @@ async fn native_two_hop_relay_delivers_the_first_fragment_before_the_last_and_re
     }
     let mut followed = incoming_two.consume().follow("room-media", None).unwrap();
     let b = followed.available().await.unwrap().unwrap();
-    let mut sound = b.datagrams("audio-datagram").unwrap();
+    let catalog = next_catalog(&mut read_catalog(&b).await).await;
+    let mut sound = b.datagrams(catalog_track(&catalog, "audio", "datagram")).unwrap();
     demand_packet(&mut audio, true).await;
     let p = datagram::Datagram::new(
         Timestamp::unscaled(1_010_000),

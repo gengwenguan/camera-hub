@@ -227,6 +227,8 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/", get(web::index))
         .route("/phone-control", get(web::phone_control))
+        .route("/phone-evaluation", get(web::phone_evaluation))
+        .route("/phone-evaluation.js", get(web::phone_evaluation_app))
         .route("/phone-control.js", get(web::phone_control_app))
         .route("/phone-control.css", get(web::phone_control_style))
         .route("/phone-stream.js", get(web::phone_stream))

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Camera Hub 手机远控房间
-  version: "1.5"
+  version: "1.6"
 servers:
   - url: /api/v1/remote-control
     description: 配置了 remote-control 的 Hub 的 HTTPS 入口
@@ -22,6 +22,7 @@ paths:
                 required: [rooms, devicePort]
                 properties:
                   devicePort: {type: integer, minimum: 1, maximum: 65535, description: 设备 MoQT UDP 端口}
+                  evaluationPort: {type: integer, nullable: true, description: 仅创建评测专用房间时监听}
                   rooms:
                     type: array
                     items: {$ref: '#/components/schemas/RoomStatus'}
@@ -47,6 +48,7 @@ paths:
                     required: [deviceToken, controllerToken]
                     properties:
                       deviceToken: {type: string}
+                      devicePort: {type: integer, minimum: 1, maximum: 65535, description: 该房间的实际设备接入端口}
                       controllerToken: {type: string}
         default: {$ref: '#/components/responses/Problem'}
         '403': {description: 需要 HTTPS 且 TCP 对端属于可信网络}
@@ -168,12 +170,83 @@ paths:
         '503': {description: device_offline，设备离线}
         '504': {description: clock_timeout，1 秒内无有效回执；控制连接继续可用}
         default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/evaluation:
+    x-relay-capability: evaluation
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    get:
+      operationId: getEvaluationStatus
+      responses:
+        '200':
+          description: 评测 UDP 入口及设备就绪状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [port, deviceReady, repairConfigurable, busy]
+                properties:
+                  port: {type: integer}
+                  deviceReady: {type: boolean}
+                  repairConfigurable: {type: boolean}
+                  busy: {type: boolean}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      operationId: reserveEvaluation
+      description: 预留评测房间。配置第一跳补发并等待手机确认（旧版只允许固件默认）。返回仅供本轮、仅限评测 UDP 端口的单次观看票据。预留 30 秒过期；此时尚未施加网损。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EvaluationProfile'}
+      responses:
+        '200':
+          description: 使用独立 HTTPS 管理本轮；将票据放入 WebTransport 的 MoQT SETUP
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runId, ticket, port, path, namespace, catalogTrack, instanceId, upstreamRepairMode]
+                properties:
+                  runId: {type: string}
+                  ticket: {type: string}
+                  port: {type: integer}
+                  path: {type: string}
+                  namespace: {type: string}
+                  catalogTrack: {type: string}
+                  instanceId: {type: string}
+                  upstreamRepairMode: {enum: [notApplicable, firmwareDefault, 'on', 'off']}
+        '409': {description: 非评测房间、设备未就绪或已有一轮正在进行}
+        default: {$ref: '#/components/responses/Problem'}
+  /rooms/{roomId}/evaluation/{run}:
+    x-relay-capability: evaluation
+    parameters: [{$ref: '#/components/parameters/RoomId'}]
+    post:
+      operationId: beginEvaluation
+      parameters: [{$ref: '#/components/parameters/EvaluationRun'}]
+      description: 完成无损校时、鉴权和目录发现后，对这一对 UDP 连接启用四个方向的网损。
+      responses:
+        '200': {$ref: '#/components/responses/EvaluationReport'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      operationId: stopEvaluation
+      parameters: [{$ref: '#/components/parameters/EvaluationRun'}]
+      description: 停止网损、释放本轮观看连接，返回四方向计数；迟到的旧 runId 不会停止下一轮。
+      responses:
+        '200': {$ref: '#/components/responses/EvaluationReport'}
+        default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/media/ticket:
     x-relay-capability: media-moq
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     post:
       operationId: issueRoomMediaTicket
-      description: 无请求正文。签发 10 秒内一次性使用的 MoQT draft-22 媒体观看票据。连接同一 Hub 主机指定 UDP 端口和路径的 WebTransport，以 SETUP 中的 OUT_OF_BAND token 认证；只可订阅当前房间的音视频。
+      description: |
+        无请求正文。签发 10 秒内一次性使用的 MoQT draft-22 媒体观看票据。在同一 Hub
+        主机指定 UDP 端口和路径连接 WebTransport，以 SETUP 中的 OUT_OF_BAND token 认证。
+        从 namespace 下的 catalogTrack 订阅最新可靠组。每组包含一份完整 JSON 快照：
+        version 为 1，revision 等于组号，timescale 为 1000000；tracks 为媒体描述列表，可为空。
+        每条描述含 name、sourceId、kind（video 或 audio）、transport（stream 或 datagram）、
+        primary 与 packaging，可选 codec、width、height。选择同一 sourceId 的所需 transport，
+        使用精确 name 订阅。只应用更高 revision，取消目录已移除的订阅；名称未变时保留订阅。
+        当前没有媒体时也可使用票据持续监听目录。禁用的媒体或私有控制轨不会列出。
       responses:
         '200':
           description: 房间绑定的临时票据；不要把票据附在连接 URL 中
@@ -181,17 +254,16 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [ticket, port, path, namespace, instanceId, expiresInMs]
+                required: [ticket, port, path, namespace, catalogTrack, instanceId, expiresInMs]
                 properties:
                   ticket: {type: string, pattern: '^[0-9a-f]{64}$'}
                   port: {type: integer, minimum: 1, maximum: 65535}
                   path: {type: string, enum: [/api/v1/remote-control/media/moq]}
                   namespace: {type: string, enum: [room-media]}
+                  catalogTrack: {type: string, enum: [catalog]}
                   instanceId: {type: string}
                   expiresInMs: {type: integer, enum: [10000]}
-                  mediaDatagramSupported: {type: boolean, description: 可订阅 video-datagram / audio-datagram，原始媒体分片按连接音频优先转发；旧端可缺省}
         '429': {description: media_ticket_limit，未消费的票据达到上限}
-        '501': {description: media_not_supported，设备未声明可播放的音视频轨}
         '503': {description: device_offline，设备不在线}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/media/keyframe:
@@ -199,7 +271,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/RoomId'}]
     post:
       operationId: requestRoomVideoKeyframe
-      description: 无请求正文。使用本房间控制端 Bearer 令牌，请求当前手机为 Datagram 视频产生新关键帧。Hub 按设备连接合并请求，最多每 150 ms 转发一次，不保证请求立即编码。
+      description: 无请求正文。请求当前手机为 Datagram 视频产生新关键帧。Hub 按设备连接合并请求，最多每 150 ms 转发一次，不保证请求立即编码。兼容版本在主视频仅有一个 Datagram 观看者且压力持续时，可综合恢复请求与发送队列状态降低手机编码目标码率。
       responses:
         '204': {description: 已接受或合并请求，不能据此认定画面已恢复}
         '501': {description: media_not_supported，设备未声明视频 Datagram}
@@ -336,12 +408,34 @@ components:
     hubAdmin: {type: apiKey, in: cookie, name: camera_hub_session, description: 仅可信网络可管理房间；复用 Hub 登录}
     roomController: {type: http, scheme: bearer}
   parameters:
+    EvaluationRun:
+      name: run
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[a-f0-9]{32}$'}
     RoomId:
       name: roomId
       in: path
       required: true
       schema: {$ref: '#/components/schemas/Id'}
   responses:
+    EvaluationReport:
+      description: 预热及采样期间的网络包统计，顺序同配置。补发计数是提供给 QUIC 的分片数，不是确认送达数。
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              phase: {enum: [running, stopped, disconnected, expired, disabled, device_changed, repair_failed]}
+              upstreamRepairFragments: {type: integer, nullable: true}
+              downstreamRepairFragments: {type: integer}
+              directions:
+                type: array
+                minItems: 4
+                maxItems: 4
+                items:
+                  type: object
+                  additionalProperties: {type: integer, minimum: 0}
     ActionResult:
       description: 原样返回设备执行结果；status 为 completed 表示执行完成，仍需重新观察画面。
       content:
@@ -359,6 +453,34 @@ components:
             properties:
               code: {type: string}
   schemas:
+    EvaluationProfile:
+      type: object
+      additionalProperties: false
+      required: [directions, seed, protocol, repairUp, repairDown, warmupS, durationS, sourceFps, timelyMs]
+      properties:
+        directions:
+          description: 手机→Hub、Hub→手机、浏览器→Hub、Hub→浏览器。lossBp 为万分比；rateKbps 为 0 表示不限速。
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: object
+            additionalProperties: false
+            required: [delayMs, jitterMs, lossBp, rateKbps, queueKib]
+            properties:
+              delayMs: {type: integer, minimum: 0, maximum: 3000}
+              jitterMs: {type: integer, minimum: 0, maximum: 1000}
+              lossBp: {type: integer, minimum: 0, maximum: 10000}
+              rateKbps: {type: integer, minimum: 0, maximum: 1000000}
+              queueKib: {type: integer, minimum: 4, maximum: 512}
+        seed: {type: integer, minimum: 0, maximum: 4294967295}
+        protocol: {enum: [stream, datagram]}
+        repairUp: {type: boolean, description: stream 必须为 false}
+        repairDown: {type: boolean, description: stream 必须为 false}
+        warmupS: {type: integer, minimum: 0, maximum: 30}
+        durationS: {type: integer, minimum: 3, maximum: 180}
+        sourceFps: {type: integer, minimum: 1, maximum: 120}
+        timelyMs: {type: integer, minimum: 20, maximum: 3000}
     Point:
       type: object
       required: [x, y]
@@ -383,6 +505,7 @@ components:
       properties:
         roomId: {$ref: '#/components/schemas/Id'}
         deviceId: {$ref: '#/components/schemas/Id'}
+        evaluation: {type: boolean, default: false, description: 创建独立评测房间，每个 Hub 最多一个}
     RoomStatus:
       allOf:
         - {$ref: '#/components/schemas/RoomIdentity'}
@@ -396,8 +519,8 @@ components:
             snapshotSupported: {type: boolean, description: 设备是否在本次连接声明截图协议}
             videoSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 H.264 可靠轨}
             videoClockSupported: {type: boolean, description: 设备是否支持与视频采样同源的校时回执}
-            mediaMoqSupported: {type: boolean, description: Hub 可为本次设备会话签发 MoQ 媒体票据；不能保证观看端 UDP 可达}
-            mediaDatagramSupported: {type: boolean, description: 本次设备会话声明兼容媒体 Datagram，Hub 可逐对象转发；每个观看连接内音频优先于视频}
+            mediaMoqSupported: {type: boolean, description: 在线设备会话可签发观看票据，目录可为空；不能保证观看端 UDP 可达}
+            mediaDatagramSupported: {type: boolean, description: 当前有主画面 Datagram，可请求其关键帧；各来源实际传输方式以 Catalog 为准}
             dragDatagramSupported: {type: boolean, description: 手机声明可经 Hub 持续拖动；浏览器需另外建立控制通道}
             audioSupported: {type: boolean, description: 设备是否在本次连接声明兼容的 Opus 可靠轨}
             apiBase: {type: string, description: 本房间 API 根路径，相对于当前 Hub HTTPS 源站}

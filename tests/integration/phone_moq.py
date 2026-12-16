@@ -22,8 +22,8 @@ function packet(kind) {
     out.set(meta, 4); out.set(sample[kind], 4+meta.length);
     return out;
 }
-export async function open({signal, url, namespace, ticket, datagrams=false}) {
-    if (url.origin !== "https://relay.test:4443" || namespace !== "room-media" || url.search || ticket.length !== 64) {
+export async function open({signal, url, namespace, catalogTrack, ticket}) {
+    if (url.origin !== "https://relay.test:4443" || namespace !== "room-media" || catalogTrack !== "catalog" || url.search || ticket.length !== 64) {
         throw new Error("incorrect connection inputs");
     }
     const state = window.viewerTest;
@@ -32,13 +32,18 @@ export async function open({signal, url, namespace, ticket, datagrams=false}) {
     if (state.blockUdp) {
         await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once:true}));
     }
+    const entries = Object.keys(sample).map(kind => ({name: "fixture-" + kind, kind, sourceId: kind, primary:true}));
     return {
-        datagrams,
-        async read(kind, request, accept) {
+        closed: signal,
+        observe(callback) { callback({tracks: entries}); },
+        async read(kind, request, accept, gap, {selection, onTrack}) {
+            const track = {...entries.find(track => track.kind === kind),
+                transport: state.datagrams ? selection.preference() : "stream"};
+            onTrack(track);
             state.reads.push(kind);
             try {
                 while (!signal.aborted && !request.aborted) {
-                    if (kind !== "video" || !state.pauseVideo) await accept(packet(kind));
+                    if (kind !== "video" || !state.pauseVideo) await accept(packet(kind), track);
                     await pause(33);
                 }
             } finally { state.stops.push(kind); }
@@ -52,7 +57,8 @@ def start(browser, blocked, datagrams=False):
     page = browser.new_page(viewport={"width": 450, "height": 800})
     page.add_init_script(FIXTURE.replace("__IDR__", IDR))
     page.add_init_script("window.viewerTest = " + json.dumps(
-        {"opens": 0, "closes": 0, "reads": [], "stops": [], "blockUdp": blocked, "pauseVideo": False}))
+        {"opens": 0, "closes": 0, "reads": [], "stops": [], "blockUdp": blocked,
+         "pauseVideo": False, "datagrams": datagrams}))
     errors, tickets, actions = [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -66,7 +72,7 @@ def start(browser, blocked, datagrams=False):
             tickets.append(route.request.method)
             route.fulfill(json={"instanceId": "phone", "port": 4443, "namespace": "room-media",
                                "path": "/api/v1/remote-control/media/moq", "ticket": "b" * 64,
-                               "mediaDatagramSupported":datagrams})
+                               "catalogTrack": "catalog"})
         elif path.endswith("/actions/global"):
             actions.append(route.request.post_data_json)
             route.fulfill(json={"status": "completed"})
@@ -116,11 +122,13 @@ def audio_stays_on_moq_when_video_stalls(browser):
     page.wait_for_function("viewerTest.stops.includes('video')")
     assert page.evaluate("viewerTest.closes") == 0
     page.locator("#sound").click()
-    page.wait_for_function("viewerTest.stops.includes('audio') && viewerTest.closes === 1")
+    page.wait_for_function("viewerTest.stops.includes('audio') && viewerTest.closes === 0")
+    page.locator("#mediaTransport").select_option("https")
+    page.wait_for_function("viewerTest.closes === 1")
     assert not errors, errors
     page.close()
 
-def datagram_selection_and_old_phone_capability(browser):
+def datagram_preference_uses_catalog_and_preserves_stream_only_rooms(browser):
     page,errors,tickets,_=start(browser,blocked=False,datagrams=True)
     page.locator("#openPanel").click()
     page.locator("#mediaTransport").select_option("datagram")
@@ -131,7 +139,9 @@ def datagram_selection_and_old_phone_capability(browser):
     assert not errors,errors
     page.close()
     page,errors,_,_=start(browser,blocked=False)
-    assert page.locator('#mediaTransport option[value="datagram"]').evaluate("(option)=>option.disabled")
+    page.locator("#openPanel").click()
+    page.locator("#mediaTransport").select_option("datagram")
+    expect(page.locator("#videoTransportStatus")).to_have_text("MoQ")
     assert not errors,errors
     page.close()
 
@@ -144,8 +154,8 @@ if __name__ == "__main__":
         )
         blocked_udp_falls_back_without_blocking_home(browser)
         audio_stays_on_moq_when_video_stalls(browser)
-        datagram_selection_and_old_phone_capability(browser)
+        datagram_preference_uses_catalog_and_preserves_stream_only_rooms(browser)
         browser.close()
     print("PASS blocked_udp_falls_back_without_blocking_home")
     print("PASS audio_stays_on_moq_when_video_stalls")
-    print("PASS datagram_selection_and_old_phone_capability")
+    print("PASS datagram_preference_uses_catalog_and_preserves_stream_only_rooms")

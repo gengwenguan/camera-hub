@@ -1,4 +1,21 @@
 // HTTP chunks need not align with the relay's length-prefixed records.
+// Offsets are relative to the sample start. Include the two edges so that
+// no-picture and end-of-window freezes are measured too. Exactly 200 ms is OK.
+export function drawGapMetrics(offsets, durationMs) {
+    const threshold = 200;
+    let previous = 0, longest = 0, stalls = 0, total = 0;
+    function observe(next) {
+        const gap = next - previous;
+        longest = Math.max(longest, gap);
+        if (gap > threshold) { stalls++; total += gap; }
+        previous = next;
+    }
+    for (const at of offsets) observe(at);
+    observe(durationMs);
+    const round = ms => Math.round(ms * 10) / 10;
+    return {stallThresholdMs:threshold, stalls, stallMs:round(total), longestGapMs:round(longest)};
+}
+
 export async function readRecords(body, maxSize, consume) {
     const reader = body.getReader();
     const prefix = new Uint8Array(4);

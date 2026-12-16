@@ -2,13 +2,26 @@
 //! A room/track owns one ingress task and one bounded cache, shared by all viewers.
 use super::*;
 use moq_net_v22::{broadcast, datagram};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU8;
 use std::task::{Poll, ready};
 
 const VIDEO_BYTES: usize = 512 * 1024;
 const VIDEO_PACKETS: usize = 512;
 const AGE: Duration = Duration::from_millis(200);
 const AUDIO_AGE: Duration = Duration::from_millis(120);
+const VIDEO_REPAIR: datagram::RepairOptions = datagram::RepairOptions {
+    rank: 52,
+    max_retries: NonZeroU8::new(3).unwrap(),
+    max_age: AGE,
+};
+
+fn video_age() -> Duration {
+    #[cfg(test)]
+    { experiments::video_age() }
+    #[cfg(not(test))]
+    { AGE }
+}
 
 #[derive(Clone)]
 struct Stored {
@@ -20,6 +33,10 @@ struct Stored {
 #[cfg(test)]
 #[path = "datagrams_cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "datagrams_experiments.rs"]
+mod experiments;
 
 #[derive(Default)]
 struct Cache {
@@ -52,7 +69,7 @@ impl Cache {
     }
     fn push(&mut self, kind: media::Kind, packet: datagram::Datagram, now: Instant) {
         let (age, packets, bytes) = if kind == media::Kind::Video {
-            (AGE, VIDEO_PACKETS, VIDEO_BYTES)
+            (video_age(), VIDEO_PACKETS, VIDEO_BYTES)
         } else {
             (AUDIO_AGE, 8, 8 * 1000)
         };
@@ -92,23 +109,36 @@ impl Cache {
 
 pub(super) struct Relay {
     kind: media::Kind,
+    pressure: Arc<Pressure>,
     cache: kio::Shared<Cache>,
     demand: watch::Sender<usize>,
-    key: Arc<tokio::sync::Notify>,
+    key: Option<Arc<tokio::sync::Notify>>,
+}
+
+// Count fresh work only: a repair must not advance the reader's cursor or
+// masquerade as a new missing fragment. Taken in half-second windows.
+#[derive(Default)]
+struct Pressure {
+    skipped: std::sync::atomic::AtomicU64,
+    late: std::sync::atomic::AtomicU64,
+    sent: std::sync::atomic::AtomicU64,
 }
 
 impl Relay {
     pub(super) fn new(
         device: broadcast::Consumer,
         kind: media::Kind,
+        name: String,
         instance: String,
         mut closing: watch::Receiver<bool>,
-        key: Arc<tokio::sync::Notify>,
+        mut removed: watch::Receiver<bool>,
+        key: Option<Arc<tokio::sync::Notify>>,
     ) -> Arc<Self> {
         let cache = kio::Shared::default();
         let (demand, mut wanted) = watch::channel(0);
         let relay = Arc::new(Self {
             kind,
+            pressure: Default::default(),
             cache: cache.clone(),
             demand,
             key,
@@ -120,7 +150,7 @@ impl Relay {
                         break;
                     }
                     let receive = async {
-                        let mut source = device.datagrams(kind.datagram_name())?;
+                        let mut source = device.datagrams(name.as_str())?;
                         source.reserve_receive_buffer(
                             if kind == media::Kind::Video {
                                 VIDEO_PACKETS
@@ -147,7 +177,7 @@ impl Relay {
                                     validate(kind,&packet,&instance)?;
                                     cache.lock().push(kind,packet,Instant::now());
                                 }
-                                _ = cleanup.tick() => cache.lock().prune(Instant::now(),if kind==media::Kind::Video {AGE} else {AUDIO_AGE}),
+                                _ = cleanup.tick() => cache.lock().prune(Instant::now(),if kind==media::Kind::Video {video_age()} else {AUDIO_AGE}),
                             }
                         }
                         #[allow(unreachable_code)]
@@ -167,6 +197,7 @@ impl Relay {
             };
             tokio::select! {
                 _ = closing.wait_for(|closed| *closed) => (),
+                _ = removed.wait_for(|closed| *closed) => (),
                 _ = run => (),
             }
             let mut cache = cache.lock();
@@ -179,13 +210,20 @@ impl Relay {
     pub(super) fn options(&self) -> datagram::SourceOptions {
         datagram::SourceOptions {
             fresh_rank: self.kind.rank(),
-            repair: None,
+            repair: (self.kind == media::Kind::Video).then_some(datagram::RepairOptions {
+                max_age: video_age(),
+                ..VIDEO_REPAIR
+            }),
         }
+    }
+    pub(super) fn take_pressure(&self) -> (u64,u64,u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.pressure.skipped.swap(0,Relaxed),self.pressure.late.swap(0,Relaxed),self.pressure.sent.swap(0,Relaxed))
     }
     fn acquire(self: &Arc<Self>) -> Lease {
         self.demand.send_modify(|count| *count += 1);
-        if self.kind == media::Kind::Video {
-            self.key.notify_one();
+        if self.kind == media::Kind::Video && let Some(key) = &self.key {
+            key.notify_one();
         }
         Lease(self.clone())
     }
@@ -200,10 +238,19 @@ impl Drop for Lease {
 
 impl datagram::SourceFactory for Relay {
     fn subscribe(&self) -> Box<dyn datagram::Source> {
+        let start = self.cache.read().sequence + 1;
         Box::new(Reader {
             cache: self.cache.clone(),
+            #[cfg(test)]
+            gop_prefix_probe: self.kind == media::Kind::Video
+                && std::env::var_os("CDN_FIXED_GOP_PREFIX6").is_some(),
+            #[cfg(test)]
+            probe: experiments::Probe::from_env(self.kind),
+            pressure: self.pressure.clone(),
             kind: self.kind,
-            sequence: self.cache.read().sequence + 1,
+            start,
+            sequence: start,
+            retries: BTreeMap::new(),
         })
     }
 }
@@ -211,8 +258,55 @@ impl datagram::SourceFactory for Relay {
 #[derive(Clone)]
 struct Reader {
     cache: kio::Shared<Cache>,
+    #[cfg(test)]
+    gop_prefix_probe: bool,
+    #[cfg(test)]
+    probe: experiments::Probe,
+    pressure: Arc<Pressure>,
     kind: media::Kind,
+    start: u64,
     sequence: u64,
+    // Track only repairs actually handed to QUIC, by cache admission sequence.
+    retries: BTreeMap<u64, u8>,
+}
+
+impl Reader {
+    fn repair(&mut self, id: u64, max: usize, now: Instant) -> Option<datagram::Datagram> {
+        if self.kind != media::Kind::Video {
+            return None;
+        }
+        let cache = self.cache.read();
+        let oldest = cache.queue.front().map_or(self.sequence, |p| p.sequence);
+        while self
+            .retries
+            .first_key_value()
+            .is_some_and(|(&seq, _)| seq < oldest)
+        {
+            self.retries.pop_first();
+        }
+        if cache.closed {
+            return None;
+        }
+        let stored = cache.queue.iter().find(|p| {
+            (self.start..self.sequence).contains(&p.sequence) && p.packet.timestamp.value() == id
+        })?;
+        if now.saturating_duration_since(stored.at) >= video_age()
+            || stored.packet.payload.len() > max
+        {
+            return None;
+        }
+        // Reordered frames can leave holes after a GOP eviction. Keep the
+        // bookkeeping bounded even if the oldest cached fragment is still live.
+        if self.retries.len() == VIDEO_PACKETS && !self.retries.contains_key(&stored.sequence) {
+            return None;
+        }
+        let attempts = self.retries.entry(stored.sequence).or_default();
+        if *attempts >= VIDEO_REPAIR.max_retries.get() {
+            return None;
+        }
+        *attempts += 1;
+        Some(stored.packet.clone())
+    }
 }
 
 impl datagram::Source for Reader {
@@ -225,23 +319,42 @@ impl datagram::Source for Reader {
         max: usize,
         hint: Option<u64>,
     ) -> Poll<moq_net_v22::Result<Option<datagram::Datagram>>> {
-        if hint.is_some() {
-            return Poll::Ready(Ok(None));
+        if let Some(id) = hint {
+            return Poll::Ready(Ok(self.repair(id, max, Instant::now())));
         }
         let now = Instant::now();
         let age = if self.kind == media::Kind::Video {
-            AGE
+            video_age()
         } else {
             AUDIO_AGE
         };
         let mut selected = None;
+        let cursor = self.sequence;
+        #[cfg(test)]
+        let mut replica = false;
         let guard = ready!(self.cache.poll(waiter, |cache| {
             if cache.closed {
                 return Poll::Ready(());
             }
-            selected = cache
-                .queue
-                .iter()
+            #[cfg(test)]
+            if self.probe.active() {
+                if let Some((packet, copied)) = self.probe.take(cache, &mut self.sequence, now) {
+                    selected = Some(packet);
+                    replica = copied;
+                    return Poll::Ready(());
+                }
+                return Poll::Pending;
+            }
+            let entries = cache.queue.iter();
+            // Benchmark ablation only: restrict one reader, never the shared ingress.
+            #[cfg(test)]
+            let entries = entries.filter(|p| {
+                let key = u64::from(cache.key_floor);
+                !self.gop_prefix_probe
+                    || (key != 0 && (key..key + 6).contains(&(p.packet.timestamp.value() >> 16)))
+            });
+            let mut entries = entries;
+            selected = entries
                 .find(|p| p.sequence >= self.sequence && now.duration_since(p.at) < age)
                 .cloned();
             if selected.is_some() {
@@ -255,6 +368,23 @@ impl datagram::Source for Reader {
         }
         drop(guard);
         let packet = selected.expect("ready cache packet");
+        #[cfg(test)]
+        if replica {
+            if packet.packet.payload.len() > max {
+                return Poll::Ready(Err(moq_net_v22::StreamError::FrameTooLarge.into()));
+            }
+            return Poll::Ready(Ok(Some(packet.packet)));
+        }
+        if self.kind == media::Kind::Video {
+            use std::sync::atomic::Ordering::Relaxed;
+            if packet.sequence > cursor {
+                self.pressure.skipped.fetch_add(packet.sequence-cursor, Relaxed);
+            }
+            if now.saturating_duration_since(packet.at) >= Duration::from_millis(80) {
+                self.pressure.late.fetch_add(1, Relaxed);
+            }
+            self.pressure.sent.fetch_add(1, Relaxed);
+        }
         self.sequence = packet.sequence + 1;
         if packet.packet.payload.len() > max {
             return Poll::Ready(Err(moq_net_v22::StreamError::FrameTooLarge.into()));
@@ -263,20 +393,17 @@ impl datagram::Source for Reader {
     }
 }
 
-pub(super) async fn publish(link: &Link, kind: media::Kind, track: Option<datagram::Producer>) {
-    let Some(mut track) = track else {
-        return;
-    };
+pub(super) async fn publish(live: Arc<media_catalog::LiveTrack>, mut track: datagram::Producer) {
     let mut lease = None;
     let mut permit = None;
     loop {
         if track.priority_changed().await.is_some() {
             if lease.is_none() {
-                let Ok(slot) = link.media.permit(kind) else {
+                let Ok(slot) = live.slots.clone().try_acquire_owned() else {
                     return;
                 };
                 permit = Some(slot);
-                lease = Some(link.media.packets(kind).unwrap().acquire());
+                lease = Some(live.packets.as_ref().unwrap().acquire());
             }
         } else {
             lease.take();
@@ -333,7 +460,7 @@ pub(super) async fn request_key(
     let registry = service.registry.lock().unwrap();
     let room = authorized_room(&registry.rooms, &id, &headers)?;
     let link = room.link.as_ref().ok_or(OFFLINE)?;
-    if link.media.packets(media::Kind::Video).is_none() {
+    if link.media.primary(media::Kind::Video, media_catalog::Transport::Datagram).is_none() {
         return Err(ApiError(StatusCode::NOT_IMPLEMENTED, "media_not_supported"));
     }
     link.media.key.notify_one();

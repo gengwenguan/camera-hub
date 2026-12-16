@@ -20,6 +20,7 @@ with sync_playwright() as p:
         page=browser.new_page()
         page.expose_function("viewerReady",lambda:print("VIEWER_READY",flush=True))
         page.expose_function("firstFragment",lambda:print("FIRST_FRAGMENT",flush=True))
+        page.expose_function("catalogPhase",lambda phase:print(phase,flush=True))
         page.add_init_script("""
             const Native=WebTransport;
             window.WebTransport=class extends Native {
@@ -51,37 +52,57 @@ with sync_playwright() as p:
                 {method:"POST",headers:{Authorization:`Bearer ${token}`}});
             if(!response.ok)throw Error("ticket");
             const ticket=await response.json();
-            if(!ticket.mediaDatagramSupported)throw Error("Datagram capability");
+            if(ticket.catalogTrack!=="catalog")throw Error("Missing Catalog");
             const url=new URL(origin);url.port=ticket.port;url.pathname=ticket.path;
             const {open}=await import("/generated/relay-moq.js");
             const abort=new AbortController();
-            const viewer=await open({url,namespace:ticket.namespace,ticket:ticket.ticket,signal:abort.signal,datagrams:true});
+            const viewer=await open({url,namespace:ticket.namespace,catalogTrack:ticket.catalogTrack,
+                ticket:ticket.ticket,signal:abort.signal});
             await window.viewerReady();
-            let video=false,audio=false,fatal;
+            let video=0,audio=0,fatal, removed=false, videoSubscriptions=0;
             const active=new AbortController();
             const receive=(kind)=>(bytes)=>{
                 const n=new DataView(bytes.buffer,bytes.byteOffset).getUint32(0);
                 const meta=JSON.parse(new TextDecoder().decode(bytes.subarray(4,4+n)));
                 if(meta.instanceId!=="phone")throw Error("instance");
                 if(kind==="video") {
-                    if(bytes.length!==81920 || meta.timestampUs!=="1000000" || !meta.keyFrame ||
-                        !bytes.slice(-4096).every(x=>x===0x55))throw Error("assembled bytes");
-                    video=true;
+                    if (!meta.keyFrame) throw Error("missing keyframe");
+                    if (video === 0 && (bytes.length!==81920 || meta.timestampUs!=="1000000" ||
+                        !bytes.slice(-4096).every(x=>x===0x55))) throw Error("assembled bytes");
+                    if (video === 1 && meta.timestampUs!=="1120000") throw Error("wrong continued video");
+                    video++;
                 } else {
-                    if(meta.codec!=="opus" || meta.timestampUs!=="1010000")throw Error("Opus");
-                    audio=true;
+                    if(meta.codec!=="opus" || meta.timestampUs!==(audio === 0 ? "1010000" : "1100000"))throw Error("Opus");
+                    audio++;
                 }
             };
-            const readers=["video","audio"].map(kind=>viewer.read(kind,active.signal,receive(kind),()=>{}).catch(e=>{
+            const readers=["video","audio"].map(kind=>viewer.read(kind,active.signal,receive(kind),()=>{},
+                {preference:"datagram",sourceId:kind === "audio" ? "audio" : undefined,onTrack(track) {
+                    if (kind === "video") {
+                        if (track?.transport !== "datagram" || ++videoSubscriptions !== 1) {
+                            throw Error("Unchanged video was resubscribed");
+                        }
+                    } else if (!track) {
+                        removed = true;
+                        void window.catalogPhase("AUDIO_REMOVED");
+                    } else if (track.transport !== (removed ? "stream" : "datagram")) {
+                        throw Error("Wrong transport advertised for audio");
+                    }
+                }}).catch(e=>{
                 if(!active.signal.aborted)fatal=e;
             }));
             try {
-                for(const end=performance.now()+8000;performance.now()<end;) {
+                let notified=false;
+                for(const end=performance.now()+10000;performance.now()<end;) {
                     if(fatal)throw fatal;
-                    if(video&&audio)return;
+                    if (!notified && video===1 && audio===1) {
+                        notified=true;
+                        await window.catalogPhase("INITIAL_MEDIA");
+                    }
+                    if(video===2 && audio===2 && removed)return;
                     await new Promise(r=>setTimeout(r,10));
                 }
                 throw Error("two-hop media timeout");
             } finally {active.abort();abort.abort();await Promise.all(readers);}
         }""",dict(origin=origin,token=os.environ["HUB_TEST_TOKEN"]))
-        print("PASS 81920-byte frame and Opus arrived over two Datagram hops",flush=True)
+        print("PASS 81920-byte frame, live audio replacement and uninterrupted Datagram video",flush=True)

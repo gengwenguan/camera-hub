@@ -26,6 +26,13 @@ pub async fn phone_control_app() -> Response {
     static_response("application/javascript; charset=utf-8", PHONE_CONTROL_APP)
 }
 
+pub async fn phone_evaluation() -> impl IntoResponse {
+    ([(CACHE_CONTROL, "no-store")], Html(include_str!("../web/phone-evaluation.html")))
+}
+pub async fn phone_evaluation_app() -> Response {
+    static_response("application/javascript; charset=utf-8", include_str!("../web/phone-evaluation.js"))
+}
+
 pub async fn phone_control_style() -> Response {
     static_response("text/css; charset=utf-8", PHONE_CONTROL_STYLE)
 }

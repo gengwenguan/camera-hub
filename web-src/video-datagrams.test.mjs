@@ -87,6 +87,51 @@ test("repair assembles a delta completed just before the 200 ms gap deadline", a
   assert.deepEqual(f.events, [{id: 1, key: true}, {id: 2, key: false}, {id: 3, key: false}]);
 });
 
+test("a short burst of future frames does not cancel an unexpired repair", async (t) => {
+  const f = fixture(t, {repair: true});
+  await f.send(1, {key: true});
+  await f.send(2, {count: 2});
+  // 60 fps or a reordered burst can deliver eight future frames within 140 ms.
+  for (let id = 3; id <= 10; id++) {
+    await f.advance(17);
+    await f.send(id);
+  }
+  await f.advance(14);
+  await f.send(2, {count: 2, index: 1});
+  assert.deepEqual(f.events, Array.from({length: 10}, (_, i) => ({id: i + 1, key: i === 0})));
+});
+
+test("more buffered frames never extend the 200 ms repair deadline", async (t) => {
+  const f = fixture(t, {repair: true});
+  await f.send(1, {key: true});
+  await f.send(2, {count: 2});
+  for (let id = 3; id <= 12; id++) {
+    await f.advance(15);
+    await f.send(id);
+  }
+  await f.advance(49);
+  assert.deepEqual(f.events, [{id: 1, key: true}]);
+  await f.advance(1);
+  assert.ok(f.events.some(event => event.requestKey === true));
+  await f.send(2, {count: 2, index: 1});
+  assert.ok(!f.events.some(event => event.id === 2));
+  await f.send(13, {key: true});
+  assert.deepEqual(f.events.at(-1), {id: 13, key: true});
+});
+
+test("frame-count overflow remains bounded and a new key restores decoding", async (t) => {
+  const f = fixture(t, {repair: true});
+  await f.send(1, {key: true});
+  await f.send(2, {count: 2});
+  for (let id = 3; id <= 18; id++) await f.send(id);
+  assert.ok(f.events.some(event => event.requestKey === true));
+  await f.send(2, {count: 2, index: 1});
+  assert.ok(!f.events.some(event => event.id === 2));
+  await f.send(19, {key: true});
+  await f.send(20);
+  assert.deepEqual(f.events.slice(-2), [{id: 19, key: true}, {id: 20, key: false}]);
+});
+
 test("repair stops waiting for an incomplete IDR at 200 ms even after a duplicate", async (t) => {
   const f = fixture(t, {repair: true});
   await f.send(1, {key: true, count: 2});

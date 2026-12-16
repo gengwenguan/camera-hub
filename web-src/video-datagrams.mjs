@@ -2,6 +2,7 @@ const HEADER = 17;
 const PAYLOAD = 1000 - HEADER;
 const MAX_FRAME = 256 * 1024;
 const MAX_FRAMES = 6;
+const REPAIR_MAX_FRAMES = 16;
 const REASSEMBLY_MS = 100;
 const REPAIR_REASSEMBLY_MS = 200;
 
@@ -14,8 +15,9 @@ class Reassembly {
   retired = 0;
   gapDeadline = Infinity;
 
-  constructor(windowMs) {
+  constructor(windowMs, maxFrames) {
     this.windowMs = windowMs;
+    this.maxFrames = maxFrames;
   }
 
   push(packet, now) {
@@ -31,7 +33,7 @@ class Reassembly {
         packet.timestamp.value !== id * 65536 + index) return;
 
     this.newest = Math.max(this.newest, id);
-    const oldest = this.newest - MAX_FRAMES + 1;
+    const oldest = this.newest - this.maxFrames + 1;
     if (id < oldest) return;
     for (const key of this.frames.keys()) {
       if (key < oldest) this.frames.delete(key);
@@ -56,7 +58,7 @@ class Reassembly {
     if (this.next) {
       const frame = this.frames.get(this.next);
       if (frame?.remaining === 0 && !frame.expired && now < this.gapDeadline) return this.assemble(frame);
-      waiting = now < this.gapDeadline && this.newest - this.next < MAX_FRAMES;
+      waiting = now < this.gapDeadline && this.newest - this.next < this.maxFrames;
       if (!waiting) {
         this.retired = this.next;
         this.frames.delete(this.retired);
@@ -105,7 +107,13 @@ class Reassembly {
 }
 
 export async function readVideoDatagrams(track, accept, lost, {repair = false} = {}) {
-  const reassembly = new Reassembly(repair ? REPAIR_REASSEMBLY_MS : REASSEMBLY_MS);
+  // Count and time are separate bounds. Six frames can arrive in <100 ms
+  // at 60 fps (or in one network burst), before a valid repair comes back.
+  // Keep the 200 ms deadline; a larger count does not add playout delay.
+  const reassembly = new Reassembly(
+    repair ? REPAIR_REASSEMBLY_MS : REASSEMBLY_MS,
+    repair ? REPAIR_MAX_FRAMES : MAX_FRAMES,
+  );
   const timeout = Symbol();
   let pending;
   try {

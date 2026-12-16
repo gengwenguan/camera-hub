@@ -55,6 +55,7 @@ impl Hub {
         ));
         std::fs::create_dir(&dir).unwrap();
         let mut config = Config::parse_from(["camera-hub"]);
+        config.remote_control_eval_port=0;
         config.tls_cert = dir.join("cert.pem");
         config.tls_key = dir.join("key.pem");
         config.certificates_config_file = dir.join("certificates.json");
@@ -102,6 +103,8 @@ impl Hub {
             .clone()
             .nest("/off-link", off_link)
             .route("/phone-control", get(crate::web::phone_control))
+            .route("/phone-evaluation",get(crate::web::phone_evaluation))
+            .route("/phone-evaluation.js",get(crate::web::phone_evaluation_app))
             .route("/phone-control.js", get(crate::web::phone_control_app))
             .route("/phone-control.css", get(crate::web::phone_control_style))
             .route("/phone-stream.js", get(crate::web::phone_stream))
@@ -369,10 +372,7 @@ impl Phone {
         }});
         catalog_body["control"].as_object_mut().unwrap()
             .extend(capabilities.as_object().unwrap().clone());
-        if !tracks.is_empty() {
-            catalog_body["timescale"] = 1_000_000.into();
-            catalog_body["tracks"] = tracks.into();
-        }
+        add_media(&mut catalog_body, tracks);
         let screenshots = supported.then(|| {
             catalog_body["control"]["snapshotTrack"] = "screenshots".into();
             broadcast
@@ -434,6 +434,26 @@ impl Phone {
         .await
         .expect("device can subscribe to commands")
     }
+}
+
+fn add_media(body: &mut Value, mut tracks: Vec<Value>) {
+    // Built-in test devices declare their bindings explicitly on the wire.
+    let media: Vec<_> = tracks.iter_mut().map(|track| {
+        let name = track["name"].as_str().unwrap().to_owned();
+        let is_audio = track["codec"] == "opus";
+        track["role"] = if is_audio { "audio" } else { "video" }.into();
+        track["isLive"] = true.into();
+        if is_audio {
+            track["samplerate"] = 48000.into();
+            track["channelConfig"] = "2".into();
+        }
+        let (source, transport) = name.strip_suffix("-datagram")
+            .map_or((name.as_str(), "stream"), |source| (source, "datagram"));
+        json!({"name":name,"sourceId":source,"transport":transport,"primary":true})
+    }).collect();
+    body["timescale"] = 1_000_000.into();
+    body["tracks"] = tracks.into();
+    body["media"] = media.into();
 }
 
 fn send(track: &mut track::Producer, seq: u64, body: &Value) {

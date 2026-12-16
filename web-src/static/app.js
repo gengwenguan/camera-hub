@@ -2625,6 +2625,8 @@
         const text = {
             trusted_network_required: "请连接 Hub 的同一局域网，或受信任的 VPN 后再管理房间。",
             room_exists: "这个房间 ID 已存在。",
+            evaluation_room_exists: "已有一个评测房间，请使用现有房间。",
+            evaluation_port_unavailable: "评测 UDP 端口无法监听，请检查端口设置。",
             invalid_room_or_device: "请检查房间和设备 ID 的格式。",
             room_not_found: "该房间已不存在，请刷新列表。",
         }[body?.code] || ([401, 404].includes(response.status)
@@ -2634,12 +2636,12 @@
     }
 
     async function refreshRemoteRooms() {
-        const { rooms, devicePort } = await roomRequest(remoteRoomsPath);
+        const { rooms, devicePort, evaluationPort } = await roomRequest(remoteRoomsPath);
         $("remoteDeviceUrl").value = `moqt://${location.hostname}:${devicePort}`;
         $("remoteRoomList").innerHTML = rooms.map((room) => {
             const features = [room.snapshotSupported && "截图", room.videoSupported && "视频", room.audioSupported && "音频"].filter(Boolean);
             return `<div class="device-service-row">
-                <div><strong>${esc(room.roomId)}</strong><p>设备：${esc(room.deviceId)}</p></div>
+                <div><strong>${esc(room.roomId)}</strong><p>设备：${esc(room.deviceId)}${room.evaluation ? " · 评测 UDP " + (evaluationPort ?? "未开启") : ""}</p></div>
                 <div><strong>${room.connected ? "设备在线" : "等待设备连接"}</strong>
                     ${features.length ? `<p><small>已声明：${features.join(" · ")}；实际可用性以手机授权为准</small></p>` : ""}</div>
                 <div class="settings-actions">
@@ -2687,10 +2689,11 @@
             const result = await roomRequest(remoteRoomsPath, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(Object.fromEntries(new FormData(form))),
+                body: JSON.stringify({...Object.fromEntries(new FormData(form)),evaluation:$("createEvaluationRoom").checked}),
             });
             if (state.view === "phone") {
                 $("remoteRoomCreated").textContent = `房间 ${result.roomId} 已创建`;
+                $("createdDeviceAddress").textContent = result.devicePort ? `该房间的手机接入地址：moqt://${location.hostname}:${result.devicePort}` : "";
                 $("remoteDeviceToken").value = result.deviceToken;
                 $("remoteControllerToken").value = result.controllerToken;
                 $("remoteControlUrl").value = `${location.origin}/phone-control?room=${encodeURIComponent(result.roomId)}#token=${encodeURIComponent(result.controllerToken)}`;

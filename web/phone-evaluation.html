@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>弱网评测 · 手机远控</title>
+<style>
+:root{color-scheme:dark;font:15px/1.55 system-ui,sans-serif;background:#0c1115;color:#ecf3f0}*{box-sizing:border-box}
+body{max-width:1050px;margin:auto;padding:24px 18px 60px}header,section{margin:18px 0}h1,h2,h3,p{margin:.35em 0}h1{font-size:clamp(1.6rem,4vw,2.4rem)}h2{font-size:1.14rem}h3{font-size:.96rem}
+header small{letter-spacing:.12em;color:#75e1a9}section{padding:18px;border:1px solid #33423e;border-radius:14px;background:#18221f}
+label{display:grid;gap:4px;font-size:.85rem}button,input,select{font:inherit;background:#0f1715;color:inherit;border:1px solid #4b6257;border-radius:7px;padding:7px 10px}
+button{cursor:pointer;min-height:40px}button:disabled,fieldset:disabled{opacity:.6}button.primary{background:#84e5b1;color:#0c1711;font-weight:bold}a{color:#91e2b6}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:end}.row label{flex:1;min-width:120px}.row input{width:100%}.muted,small{color:#adbbb5}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(23rem,100%),1fr));gap:12px}
+fieldset{border:0;padding:0;margin:0;min-width:0}.hop{border:1px solid #384a42;border-radius:10px;padding:10px}.dir{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}.dir input{width:100%;padding:5px}.dir label{font-size:.74rem}
+canvas{display:block;width:100%;height:min(32vh,260px);object-fit:contain;background:#080b0a;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:18em;overflow:auto}.check{display:flex;align-items:center;gap:6px}.check input{width:auto}
+.table{overflow:auto}table{border-collapse:collapse;font-size:.88rem}th,td{padding:6px 10px;white-space:nowrap;border-bottom:1px solid #405248;text-align:left}#message{color:#a4e4bf}
+</style></head>
+<body><header><small>手机远控 / 播放质量</small><h1>弱网评测</h1><p>在相同片源和网损下对比 MoQ 可靠流与 Datagram。测量期间始终使用所选传输。</p></header>
+<section><h2>接入评测房间</h2><p class="muted">在 Hub 管理页新建“弱网评测专用房间”，让手机使用该房间的设备地址。电脑和手机只需能访问 Hub。</p>
+<form id="credentials" class="row"><label>房间 ID<input id="room" required maxlength="64"></label><label>控制端令牌<input id="token" required type="password" autocomplete="off"></label><button>检查连接</button></form>
+<p id="status" role="status">等待检查房间。</p></section>
+<form id="experiment"><fieldset id="controls">
+<section><h2>两跳网络条件</h2><p class="muted">每个方向独立作用于 UDP 包，包括反向 ACK。限速 0 表示不限速；附加延迟不包含真实网络耗时。</p>
+<div class="row"><label>预设<select id="preset"><option value="baseline">无注入基线</option><option value="up">仅第一跳弱</option><option value="down">仅第二跳弱</option><option value="both">两跳都弱</option></select></label>
+<label>随机种子<input id="seed" type="number" min="0" max="4294967295" value="42" required></label><button type="button" id="apply">应用预设</button></div><div class="grid" id="hops"></div></section>
+<section><h2>播放与采样</h2><div class="row">
+<label>传输模式<select id="protocol"><option value="stream">MoQ 可靠流</option><option value="datagram">MoQ Datagram</option></select></label>
+<label>预热秒数<input id="warmupS" type="number" min="0" max="30" value="3" required></label>
+<label>采样秒数<input id="durationS" type="number" min="3" max="180" value="20" required></label>
+<label>片源目标 FPS<input id="sourceFps" type="number" min="1" max="120" value="30" required></label>
+<label>及时绘制阈值 ms<input id="timelyMs" type="number" min="20" max="3000" value="200" required></label></div>
+<div class="row"><label class="check"><input type="checkbox" id="repairUp" checked>第一跳补发</label><label class="check"><input type="checkbox" id="repairDown" checked>第二跳补发</label></div>
+<p class="muted">请在手机本地循环播放固定运动画面；填入对应的目标帧率。补发选项仅作用于 Datagram，组帧窗口固定为 200 ms。</p>
+<div class="row"><button class="primary" id="start" disabled>开始一轮</button><button type="button" id="compare" disabled>同条件对比两种传输</button>
+<label>从导出记录复用配置<input type="file" id="load" accept=".json,application/json"></label></div></section></fieldset></form>
+<section><div class="row"><h2>接收端画面</h2><button type="button" id="stop" disabled>停止</button></div><p id="message" aria-live="polite">尚未开始。</p><canvas id="screen" width="320" height="180"></canvas></section>
+<section><div class="row"><h2>本页结果</h2><button type="button" id="download" disabled>导出 JSON</button></div>
+<p class="muted">相邻绘制间隔严格超过 200 ms 记一次卡顿，累计整个间隔，包含采样首尾。及时绘制率另按采样到绘制的延时计算；跨设备校时无效时不计算延时。</p>
+<div class="table"><table><thead><tr><th>协议 / 状态</th><th>绘制 FPS</th><th>及时绘制率</th><th>P50 / P95 延时</th><th>卡顿</th><th>首帧</th></tr></thead><tbody id="history"></tbody></table></div>
+<details><summary>最近一轮的统计和网损明细</summary><pre id="details">暂无数据</pre></details></section>
+<script type="module" src="/phone-evaluation.js"></script></body></html>

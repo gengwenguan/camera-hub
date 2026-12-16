@@ -4,6 +4,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use moq_net_v22::Timescale;
 #[path = "datagrams_tests.rs"]
 mod packet_tests;
+#[path = "evaluation_tests.rs"]
+mod evaluation_tests;
 
 // A 32x32 Constrained Baseline Annex B GOP and a 48 kHz stereo Opus packet,
 // encoded with FFmpeg. These are encoded bytes, not a simulated transport.
@@ -57,6 +59,8 @@ async fn ticket(hub: &Hub, room: &str, token: &str) -> String {
     assert_eq!(info["port"], hub.udp.port());
     assert_eq!(info["path"], "/api/v1/remote-control/media/moq");
     assert_eq!(info["namespace"], "room-media");
+    assert_eq!(info["catalogTrack"], "catalog");
+    assert!(info.get("mediaDatagramSupported").is_none());
     assert_eq!(info["instanceId"], "phone");
     assert_eq!(info["expiresInMs"], 10_000);
     info["ticket"].as_str().unwrap().into()
@@ -84,6 +88,105 @@ async fn next_media_group(reader: &mut track::Ordered) -> moq_net_v22::group::Co
             }
         }
     }).await.unwrap()
+}
+
+async fn read_catalog(b: &moq_net_v22::broadcast::Consumer) -> track::Ordered {
+    b.track("catalog").unwrap().subscribe(None).await.unwrap().ordered()
+}
+
+async fn next_catalog(reader: &mut track::Ordered) -> Value {
+    let frame = next_media_frame(&mut next_media_group(reader).await).await;
+    let catalog: Value = serde_json::from_slice(&frame.payload).unwrap();
+    assert_eq!(catalog["version"], 1);
+    assert_eq!(catalog["revision"], frame.timestamp.value());
+    catalog
+}
+
+fn catalog_track<'a>(catalog: &'a Value, kind: &str, transport: &str) -> &'a str {
+    catalog["tracks"].as_array().unwrap().iter().find(|item|
+        item["kind"] == kind && item["transport"] == transport && item["primary"] == true
+    ).unwrap()["name"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn live_catalog_reconciles_tracks_without_resetting_unchanged_video() {
+    let hub = Hub::start().await;
+    let keys = hub.create("catalog").await;
+    let mut phone = Phone::connect(&hub, "catalog", "ctl", &keys.device_token).await;
+    let info = track::Info::default().with_timescale(Timescale::MICRO)
+        .with_max_age(Duration::from_millis(500));
+    let mut video = phone._route.broadcast().create_track("main-screen", info.clone()).unwrap();
+    let mut audio = phone._route.broadcast().create_track("system-audio", info).unwrap();
+    phone.ready("phone");
+    hub.wait_for("catalog", &keys.controller_token, Some("phone")).await;
+
+    let incoming = moq_tokio_v22::origin::spawn();
+    let credential = ticket(&hub, "catalog", &keys.controller_token).await;
+    let _connection = connect_viewer(&hub, &credential, viewer::ENDPOINT, &incoming).await.unwrap();
+    let mut found = incoming.consume().follow("room-media", None).unwrap();
+    let broadcast = tokio::time::timeout(WAIT, found.available()).await.unwrap().unwrap().unwrap();
+    let mut directory = read_catalog(&broadcast).await;
+    assert_eq!(next_catalog(&mut directory).await["tracks"], json!([]));
+
+    let mut update = json!({
+        "timescale":1000000,
+        "tracks":[{"name":"main-screen","packaging":"ai-control.screen.v1",
+                   "role":"video","isLive":true}],
+        "media":[{"name":"main-screen","sourceId":"screen","transport":"stream","primary":true}]
+    });
+    send(&mut phone._catalog, 1, &update);
+    let first = next_catalog(&mut directory).await;
+    assert_eq!(first["tracks"][0]["sourceId"], "screen");
+    assert!(first["tracks"][0].get("codec").is_none());
+    assert!(!video.demand().wanted());
+    let video_name = catalog_track(&first, "video", "stream");
+    let mut downstream = broadcast.track(video_name).unwrap().subscribe(None).await.unwrap().ordered();
+    demand(&video, true).await;
+    let first_frame = packet("phone", 1_000_000, IDR);
+    video.write_frame(frame(1_000_000, &first_frame)).unwrap();
+    assert_eq!(next_media_frame(&mut next_media_group(&mut downstream).await).await.payload, first_frame);
+
+    // The private results track must never be exported, even with valid-looking format metadata.
+    let mut invalid = update.clone();
+    invalid["tracks"][0]["name"] = "results".into();
+    invalid["media"][0]["name"] = "results".into();
+    send(&mut phone._catalog, 2, &invalid);
+    assert!(tokio::time::timeout(Duration::from_millis(120), directory.next_item()).await.is_err());
+
+    update["tracks"][0]["codec"] = "avc1.42c00a".into();
+    update["tracks"].as_array_mut().unwrap().push(json!({"name":"system-audio","packaging":"ai-control.audio.v1",
+        "role":"audio","isLive":true,"codec":"opus","samplerate":48000,"channelConfig":"2"}));
+    update["media"].as_array_mut().unwrap().push(json!({"name":"system-audio","sourceId":"speaker",
+        "transport":"stream","primary":true}));
+    send(&mut phone._catalog, 3, &update);
+    let second = next_catalog(&mut directory).await;
+    assert_eq!(second["revision"], first["revision"].as_u64().unwrap() + 1);
+    assert_eq!(catalog_track(&second, "video", "stream"), video_name);
+    assert_eq!(second["tracks"][0]["codec"], "avc1.42c00a");
+    let old_audio = catalog_track(&second, "audio", "stream");
+    let mut downstream_audio = broadcast.track(old_audio).unwrap().subscribe(None).await.unwrap().ordered();
+    demand(&audio, true).await;
+    let sound = packet("phone", 1_030_000, OPUS);
+    audio.write_frame(frame(1_030_000, &sound)).unwrap();
+    assert_eq!(next_media_frame(&mut next_media_group(&mut downstream_audio).await).await.payload, sound);
+
+    let mut removal = update.clone();
+    removal["tracks"].as_array_mut().unwrap().pop();
+    removal["media"].as_array_mut().unwrap().pop();
+    send(&mut phone._catalog, 4, &removal);
+    let third = next_catalog(&mut directory).await;
+    assert_eq!(third["tracks"].as_array().unwrap().len(), 1);
+    demand(&audio, false).await; // The viewer still owns its old subscription.
+    assert!(video.demand().wanted());
+    let latest = packet("phone", 1_500_000, IDR);
+    video.write_frame(frame(1_500_000, &latest)).unwrap();
+    assert_eq!(next_media_frame(&mut next_media_group(&mut downstream).await).await.payload, latest);
+
+    send(&mut phone._catalog, 5, &update);
+    let fourth = next_catalog(&mut directory).await;
+    assert_ne!(catalog_track(&fourth, "audio", "stream"), old_audio);
+    assert_eq!(catalog_track(&fourth, "video", "stream"), video_name);
+    drop(downstream_audio);
 }
 
 #[tokio::test]
@@ -114,13 +217,15 @@ async fn webtransport_viewer_forwards_original_video_and_audio_without_control_r
         let mut found = incoming.consume().follow(wrong, None).unwrap();
         assert!(!matches!(tokio::time::timeout(Duration::from_millis(100), found.available()).await, Ok(Ok(Some(_)))));
     }
-    for wrong in ["commands", "results", "catalog", "screenshots"] {
+    for wrong in ["commands", "results", "screenshots", "video", "audio"] {
         if let Ok(track) = broadcast.track(wrong) {
             assert!(!matches!(tokio::time::timeout(Duration::from_millis(100), track.subscribe(None)).await, Ok(Ok(_))));
         }
     }
 
-    let mut downstream_video = broadcast.track("video").unwrap().subscribe(None).await.unwrap().ordered();
+    let catalog = next_catalog(&mut read_catalog(&broadcast).await).await;
+    assert!(!video.demand().wanted() && !audio.demand().wanted());
+    let mut downstream_video = broadcast.track(catalog_track(&catalog, "video", "stream")).unwrap().subscribe(None).await.unwrap().ordered();
     demand(&video, true).await;
     assert!(!audio.demand().wanted());
     let first = packet("phone", 1_000_000, IDR);
@@ -136,7 +241,7 @@ async fn webtransport_viewer_forwards_original_video_and_audio_without_control_r
     assert_eq!(frame.timestamp.value(), 1_033_333);
     drop(received);
 
-    let mut downstream_audio = broadcast.track("audio").unwrap().subscribe(None).await.unwrap().ordered();
+    let mut downstream_audio = broadcast.track(catalog_track(&catalog, "audio", "stream")).unwrap().subscribe(None).await.unwrap().ordered();
     demand(&audio, true).await;
     let sound = packet("phone", 1_050_000, OPUS);
     audio.write_frame(self::frame(1_050_000, &sound)).unwrap();
@@ -147,7 +252,7 @@ async fn webtransport_viewer_forwards_original_video_and_audio_without_control_r
 
     let stale_ticket = ticket(&hub, "a", &a.controller_token).await;
     hub.delete("a").await;
-    tokio::time::timeout(WAIT, connection.closed()).await.unwrap();
+    let _ = tokio::time::timeout(WAIT, connection.closed()).await.unwrap();
     demand(&video, false).await;
     assert!(connect_viewer(&hub, &stale_ticket, path, &incoming).await.is_err());
     hub.wait_for("b", &b.controller_token, Some("phone")).await;
@@ -163,7 +268,8 @@ async fn webtransport_viewer_and_https_share_media_viewer_capacity() {
     let connection = connect_viewer(&hub, &credential, "/api/v1/remote-control/media/moq", &incoming).await.unwrap();
     let mut followed = incoming.consume().follow("room-media", None).unwrap();
     let broadcast = tokio::time::timeout(WAIT, followed.available()).await.unwrap().unwrap().unwrap();
-    let mut read = broadcast.track("video").unwrap().subscribe(None).await.unwrap().ordered();
+    let catalog = next_catalog(&mut read_catalog(&broadcast).await).await;
+    let mut read = broadcast.track(catalog_track(&catalog, "video", "stream")).unwrap().subscribe(None).await.unwrap().ordered();
     demand(&video, true).await;
     let first = packet("phone", 1_000_000, IDR);
     video.write_frame(frame(1_000_000, &first)).unwrap();

@@ -1,6 +1,7 @@
 import { Clock, Errors, Origin, Path, Time } from "@moq/relay-net";
 import { connect } from "./node_modules/@moq/relay-net/connection/connect.js";
 import {readVideoDatagrams} from "./video-datagrams.mjs";
+import {decodeCatalog, selectTrack} from "./media-catalog.mjs";
 
 const VERSION = "moq-transport-22";
 const MAX_BYTES = { video: 256 * 1024, audio: 16 * 1024 };
@@ -10,18 +11,38 @@ const ranges = {
         order: "ascending" }],
 };
 
-export async function open({ url, namespace, ticket, signal, datagrams = false, requestKey = () => {} }) {
+function waitForChange(signal, timeout) {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+        const finish = () => {
+            signal.removeEventListener("abort", finish);
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = timeout === undefined ? undefined : setTimeout(finish, timeout);
+        signal.addEventListener("abort", finish, {once: true});
+    });
+}
+
+export async function open({ url, namespace, catalogTrack, ticket, signal, requestKey = () => {} }) {
     const subscriber = new Origin.Producer();
-    let session, broadcast;
-    const close = () => {
-        signal.removeEventListener("abort", close);
+    const closed = new AbortController();
+    const listeners = new Set();
+    let session, broadcast, directory, snapshot;
+    const stop = () => close(signal.reason);
+    const close = (reason) => {
+        if (closed.signal.aborted) return;
+        closed.abort(reason);
+        signal.removeEventListener("abort", stop);
+        directory?.close();
         session?.close();
         broadcast?.close();
         subscriber.close();
+        listeners.clear();
     };
     try {
         signal.throwIfAborted();
-        signal.addEventListener("abort", close, { once: true });
+        signal.addEventListener("abort", stop, { once: true });
         session = await connect({
             url, versions: [VERSION], websocket: { enabled: false },
             tokens: [ticket], consume: subscriber, signal,
@@ -30,20 +51,49 @@ export async function open({ url, namespace, ticket, signal, datagrams = false, 
         if (session.version !== VERSION) throw new Error("MoQ 协议版本不匹配");
         broadcast = await subscriber.request(Path.from(namespace)).broadcast();
         signal.throwIfAborted();
-        return {
-            datagrams,
-            async read(kind, signal, accept, gap) {
+        directory = broadcast.track(catalogTrack).subscribe({
+            ranges: [{start:{live:{min: Clock.Duration.ZERO, max: Clock.Duration.ZERO}}, priority:100}],
+        });
+        const follow = async () => {
+            const reader = directory.ordered();
+            while (!closed.signal.aborted) {
+                const item = await reader.nextItem();
+                if (item?.kind === "gap") continue;
+                if (item?.kind !== "group") throw new Error("MoQ 媒体目录已结束");
+                const group = item.group;
+                try {
+                    const frame = await group.readFrame();
+                    if (!frame) continue;
+                    const next = decodeCatalog(frame.payload, frame.timestamp.value);
+                    if (snapshot && next.revision <= snapshot.revision) continue;
+                    snapshot = next;
+                    for (const notify of listeners) notify(snapshot);
+                } catch (error) {
+                    if (!(error instanceof Errors.Stream)) throw error;
+                } finally { group.close(); }
+            }
+        };
+        void follow().catch(close);
+        void Promise.resolve(session.closed).then(() => close(new Error("MoQ 连接已结束")), close);
+        const observe = (notify) => {
+            if (closed.signal.aborted) return () => {};
+            listeners.add(notify);
+            if (snapshot) notify(snapshot);
+            return () => listeners.delete(notify);
+        };
+        const readTrack = async (selected, signal, accept, gap) => {
+                const {kind, name, transport, primary} = selected;
                 signal.throwIfAborted();
-                if (datagrams) {
-                    const track=broadcast.datagrams(`${kind}-datagram`);
+                if (transport === "datagram") {
+                    const track=broadcast.datagrams(name);
                     const stop=()=>track.close();
                     signal.addEventListener("abort",stop,{once:true});
                     try {
                         if (kind==="video") {
                             await readVideoDatagrams(track,accept,(request)=>{
                                 gap();
-                                if (request) requestKey();
-                            });
+                                if (request && primary) requestKey();
+                            }, {repair: true});
                         } else {
                             let last=-1n;
                             for (;;) {
@@ -64,7 +114,7 @@ export async function open({ url, namespace, ticket, signal, datagrams = false, 
                         stop();
                     }
                 }
-                const track = broadcast.track(kind).subscribe({ ranges: ranges[kind] });
+                const track = broadcast.track(name).subscribe({ ranges: ranges[kind] });
                 const stop = () => track.close();
                 signal.addEventListener("abort", stop, { once: true });
                 try {
@@ -101,6 +151,57 @@ export async function open({ url, namespace, ticket, signal, datagrams = false, 
                 } finally {
                     signal.removeEventListener("abort", stop);
                     stop();
+                }
+        };
+        return {
+            observe,
+            closed: closed.signal,
+            async read(kind, signal, accept, gap, {preference, sourceId, onTrack, selection, strict=false}) {
+                const lifetime = AbortSignal.any([signal, closed.signal]);
+                let selected, ready = false, change = new AbortController();
+                const refresh = () => {
+                    if (!snapshot) return;
+                    let next = selectTrack(snapshot.tracks, kind,
+                        selection ? selection.preference() : preference,
+                        selection ? selection.source(kind) : sourceId);
+                    if (strict && next?.transport !== preference) next=undefined;
+                    if (ready && next?.name === selected?.name) return;
+                    ready = true;
+                    selected = next;
+                    const previous = change;
+                    change = new AbortController();
+                    previous.abort();
+                };
+                const unobserve = observe(refresh);
+                selection?.events.addEventListener("change", refresh);
+                try {
+                    for (;;) {
+                        lifetime.throwIfAborted();
+                        const track = selected;
+                        const changed = change.signal;
+                        const attempt = AbortSignal.any([lifetime, changed]);
+                        if (ready) onTrack(track);
+                        if (!track) {
+                            await waitForChange(attempt);
+                            continue;
+                        }
+                        try {
+                            await readTrack(track, attempt, packet => {
+                                attempt.throwIfAborted();
+                                return accept(packet, track);
+                            }, () => { if (!attempt.aborted) gap(); });
+                            throw new Error("MoQ 媒体已结束");
+                        } catch (error) {
+                            lifetime.throwIfAborted();
+                            // The track's FIN may arrive before its Catalog revision.
+                            if (!changed.aborted) await waitForChange(attempt, 750);
+                            lifetime.throwIfAborted();
+                            if (!changed.aborted) throw error;
+                        }
+                    }
+                } finally {
+                    selection?.events.removeEventListener("change", refresh);
+                    unobserve();
                 }
             },
         };
