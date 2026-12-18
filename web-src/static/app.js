@@ -2618,6 +2618,13 @@
     const remoteRoomsPath = "/api/v1/remote-control/rooms";
     let remoteRoomsBusy = false;
 
+    function remoteRoomLink(roomId, evaluation, token) {
+        const url = new URL(evaluation ? "/phone-evaluation" : "/phone-control", location.origin);
+        url.searchParams.set("room", roomId);
+        if (token) url.hash = new URLSearchParams({ token }).toString();
+        return url.pathname + url.search + url.hash;
+    }
+
     async function roomRequest(path, options) {
         const response = await fetch(path, { cache: "no-store", ...options });
         const body = await response.json().catch(() => null);
@@ -2645,7 +2652,7 @@
                 <div><strong>${room.connected ? "设备在线" : "等待设备连接"}</strong>
                     ${features.length ? `<p><small>已声明：${features.join(" · ")}；实际可用性以手机授权为准</small></p>` : ""}</div>
                 <div class="settings-actions">
-                    <a class="button primary" href="/phone-control?room=${encodeURIComponent(room.roomId)}" target="_blank" rel="noopener">进入远控</a>
+                    <a class="button primary" href="${remoteRoomLink(room.roomId, room.evaluation)}" target="_blank" rel="noopener">${room.evaluation ? "进入评测" : "进入远控"}</a>
                     <button class="button danger" type="button" data-delete-room="${esc(room.roomId)}">删除</button>
                 </div>
             </div>`;
@@ -2685,18 +2692,20 @@
         remoteRoomsBusy = true;
         $("createRemoteRoom").disabled = true;
         const form = event.currentTarget;
+        const evaluation = $("createEvaluationRoom").checked;
         try {
             const result = await roomRequest(remoteRoomsPath, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({...Object.fromEntries(new FormData(form)),evaluation:$("createEvaluationRoom").checked}),
+                body: JSON.stringify({...Object.fromEntries(new FormData(form)), evaluation}),
             });
             if (state.view === "phone") {
                 $("remoteRoomCreated").textContent = `房间 ${result.roomId} 已创建`;
                 $("createdDeviceAddress").textContent = result.devicePort ? `该房间的手机接入地址：moqt://${location.hostname}:${result.devicePort}` : "";
                 $("remoteDeviceToken").value = result.deviceToken;
                 $("remoteControllerToken").value = result.controllerToken;
-                $("remoteControlUrl").value = `${location.origin}/phone-control?room=${encodeURIComponent(result.roomId)}#token=${encodeURIComponent(result.controllerToken)}`;
+                $("remoteRoomLinkLabel").textContent = evaluation ? "可直接打开的评测链接" : "可直接打开的控制链接";
+                $("remoteControlUrl").value = location.origin + remoteRoomLink(result.roomId, evaluation, result.controllerToken);
                 $("remoteRoomCredentials").hidden = false;
             } else {
                 showToast("房间已创建。若未保存令牌，请删除该房间后重新创建。");

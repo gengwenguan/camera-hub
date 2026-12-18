@@ -245,8 +245,16 @@
 
         <section class="view-heading" data-view="evaluation" hidden>
             <p class="eyebrow">PROTOCOL EVALUATION</p>
-            <h1>直播协议并行评测</h1>
-            <p>一键并行启动 fMP4/MSE、HTTP-FLV、WebRTC 与 MoQ，以浏览器真实渲染帧统一统计。</p>
+            <h1>协议评测</h1>
+            <p>在这里进行摄像头协议对照或手机弱网评测。</p>
+        </section>
+
+        <section class="panel" data-view="evaluation" hidden aria-labelledby="phoneEvaluationHeading">
+            <div class="panel-heading">
+                <h2 id="phoneEvaluationHeading">手机弱网评测</h2>
+                <a class="button" href="/phone-evaluation" target="_blank" rel="noopener">打开评测页</a>
+            </div>
+            <p>使用专用房间，在相同片源和网络条件下对比 MoQ 可靠流与 Datagram。普通远控房间不受网损设置影响。</p>
         </section>
 
         <section class="panel evaluation-panel" data-view="evaluation" hidden>
@@ -1221,8 +1229,8 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
                         <label><span>设备令牌</span><span class="device-certificate-field"><input id="remoteDeviceToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteDeviceToken" aria-label="复制设备令牌">复制</button></span></label>
                         <label><span>控制端令牌</span><span class="device-certificate-field"><input id="remoteControllerToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControllerToken" aria-label="复制控制端令牌">复制</button></span></label>
                     </div>
-                    <label><span>可直接打开的控制链接</span><span class="device-certificate-field"><input id="remoteControlUrl" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControlUrl" aria-label="复制控制链接">复制</button></span></label>
-                    <p><small>链接包含控制端令牌，接收者打开即可控制本房间，无需 Hub 管理员登录。请仅提供给需要控制这台手机的人。</small></p>
+                    <label><span id="remoteRoomLinkLabel">可直接打开的控制链接</span><span class="device-certificate-field"><input id="remoteControlUrl" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControlUrl" aria-label="复制房间链接">复制</button></span></label>
+                    <p><small>链接包含本房间的控制端令牌。请仅提供给获授权的使用者，无需 Hub 管理员登录。</small></p>
                     <button type="button" class="button" id="clearRemoteRoomCredentials">已保存，关闭</button>
                 </div>
                 <details>

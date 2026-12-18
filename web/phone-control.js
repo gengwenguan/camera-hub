@@ -664,7 +664,6 @@ function openEvaluation(room,token) {
     if (token) url.hash=new URLSearchParams({token}).toString();
     location.assign(url);
 }
-$("evaluationEntry").addEventListener("click",()=>openEvaluation($("room").value,session?.token ?? access.token));
 $("connectForm").addEventListener("submit", event => {
     event.preventDefault();
     void connect({ token: $("token").value.trim(), room: $("room").value.trim() });
