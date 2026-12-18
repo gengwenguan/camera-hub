@@ -14,7 +14,7 @@ const sample = {video: bytes("__IDR__"), audio: bytes("__OPUS__")};
 function packet(kind) {
     const meta = new TextEncoder().encode(JSON.stringify({
         ...(kind === "video" ? {type:"frame", codec:"avc1.42c00a", width:32, height:32,
-            screenEpoch:"7", keyFrame:true} : {type:"audio", codec:"opus", sampleRate:48000, channels:2}),
+            screenEpoch:"7", keyFrame:!window.viewerTest.deltaOnly} : {type:"audio", codec:"opus", sampleRate:48000, channels:2}),
         version:1, instanceId:"phone", generation:"1", timestampUs:String(Math.round(performance.now()*1000)),
     }));
     const out = new Uint8Array(4 + meta.length + sample[kind].length);
@@ -32,18 +32,26 @@ export async function open({signal, url, namespace, catalogTrack, ticket}) {
     if (state.blockUdp) {
         await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once:true}));
     }
-    const entries = Object.keys(sample).map(kind => ({name: "fixture-" + kind, kind, sourceId: kind, primary:true}));
+    const entries = state.emptyCatalog ? [] :
+        Object.keys(sample).map(kind => ({name: "fixture-" + kind, kind, sourceId: kind, primary:true}));
     return {
         closed: signal,
         observe(callback) { callback({tracks: entries}); },
         async read(kind, request, accept, gap, {selection, onTrack}) {
-            const track = {...entries.find(track => track.kind === kind),
-                transport: state.datagrams ? selection.preference() : "stream"};
+            const entry = entries.find(track => track.kind === kind);
+            const track = entry && {...entry, transport: state.datagrams ? selection.preference() : "stream"};
             onTrack(track);
             state.reads.push(kind);
             try {
+                if (!track) {
+                    await new Promise(resolve => request.addEventListener("abort", resolve, {once:true}));
+                    return;
+                }
                 while (!signal.aborted && !request.aborted) {
-                    if (kind !== "video" || !state.pauseVideo) await accept(packet(kind), track);
+                    if (kind !== "video" || !state.pauseVideo) {
+                        if (kind === "video") state.videoPackets++;
+                        await accept(packet(kind), track);
+                    }
                     await pause(33);
                 }
             } finally { state.stops.push(kind); }
@@ -53,12 +61,16 @@ export async function open({signal, url, namespace, catalogTrack, ticket}) {
 """
 
 
-def start(browser, blocked, datagrams=False):
+def start(browser, blocked=False, datagrams=False, *, track_datagrams=None,
+          webtransport=True, delta_only=False, empty_catalog=False):
     page = browser.new_page(viewport={"width": 450, "height": 800})
     page.add_init_script(FIXTURE.replace("__IDR__", IDR))
     page.add_init_script("window.viewerTest = " + json.dumps(
         {"opens": 0, "closes": 0, "reads": [], "stops": [], "blockUdp": blocked,
-         "pauseVideo": False, "datagrams": datagrams}))
+         "pauseVideo": False, "datagrams": datagrams if track_datagrams is None else track_datagrams,
+         "videoPackets": 0, "deltaOnly": delta_only, "emptyCatalog": empty_catalog}))
+    if not webtransport:
+        page.add_init_script("window.WebTransport = undefined;")
     errors, tickets, actions = [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -86,16 +98,12 @@ def start(browser, blocked, datagrams=False):
 
     page.route(ORIGIN + "/**", route_request)
     page.goto(URL)
-    expect(page.locator("#screen")).to_be_visible()
-    assert page.locator("#videoTransportStatus").text_content() == "HTTPS" and tickets == []
+    expect(page.locator("#mediaTransport")).to_have_value("auto")
     return page, errors, tickets, actions
 
 
 def blocked_udp_falls_back_without_blocking_home(browser):
-    page, errors, tickets, actions = start(browser, blocked=True)
-    page.locator("#openPanel").click()
-    page.locator("#mediaTransport").select_option("moq")
-    page.locator("#closePanel").click()
+    page, errors, tickets, actions = start(browser, blocked=True, datagrams=True)
     page.wait_for_function("viewerTest.opens === 1")
     page.locator('[data-global-action="HOME"]').click()
     expect(page.locator("#action")).to_have_text("主屏已完成")
@@ -108,7 +116,9 @@ def blocked_udp_falls_back_without_blocking_home(browser):
 
 
 def audio_stays_on_moq_when_video_stalls(browser):
-    page, errors, tickets, _ = start(browser, blocked=False)
+    page, errors, tickets, _ = start(browser)
+    expect(page.locator("#screen")).to_be_visible()
+    assert page.locator("#videoTransportStatus").text_content() == "HTTPS" and tickets == []
     page.locator("#openPanel").click()
     page.locator("#mediaTransport").select_option("moq")
     expect(page.locator("#videoTransportStatus")).to_have_text("MoQ")
@@ -128,21 +138,61 @@ def audio_stays_on_moq_when_video_stalls(browser):
     assert not errors, errors
     page.close()
 
-def datagram_preference_uses_catalog_and_preserves_stream_only_rooms(browser):
-    page,errors,tickets,_=start(browser,blocked=False,datagrams=True)
-    page.locator("#openPanel").click()
-    page.locator("#mediaTransport").select_option("datagram")
+def automatic_uses_datagram_and_allows_manual_https(browser):
+    page, errors, tickets, _ = start(browser, datagrams=True)
+    expect(page.locator("#screen")).to_be_visible()
     expect(page.locator("#videoTransportStatus")).to_have_text("MoQ Datagram")
+    page.locator("#openPanel").click()
     page.locator("#sound").click()
-    expect(page.locator("#audioTransportStatus")).to_have_text("MoQ Datagram")
-    assert tickets==["POST"] and page.evaluate("viewerTest.opens")==1
-    assert not errors,errors
+    expect(page.locator("#audioStatus")).to_have_text("正在播放手机声音")
+    assert page.locator("#audioTransportStatus").text_content() == "MoQ Datagram"
+    assert tickets == ["POST"] and page.evaluate("viewerTest.opens") == 1
+    page.locator("#sound").click()
+    page.locator("#mediaTransport").select_option("https")
+    expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS")
+    expect(page.locator("#screen")).to_be_visible()
+    assert not errors, errors
     page.close()
-    page,errors,_,_=start(browser,blocked=False)
+
+
+def automatic_skips_moq_without_support(browser):
+    for datagrams, webtransport in ((False, True), (True, False)):
+        page, errors, tickets, _ = start(browser, datagrams=datagrams, webtransport=webtransport)
+        expect(page.locator("#screen")).to_be_visible()
+        assert page.locator("#videoTransportStatus").text_content() == "HTTPS" and not tickets
+        assert not errors, errors
+        page.close()
+
+
+def automatic_falls_back_if_catalog_has_no_datagram(browser):
+    page, errors, tickets, _ = start(browser, datagrams=True, track_datagrams=False)
+    expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS（已从 MoQ 回退）", timeout=3000)
+    expect(page.locator("#screen")).to_be_visible()
+    assert tickets == ["POST"] and page.evaluate("viewerTest.videoPackets") == 0
+    assert not errors, errors
+    page.close()
+
+
+def automatic_falls_back_when_no_picture_is_decoded(browser):
+    for options in ({"delta_only": True}, {"empty_catalog": True}):
+        page, errors, tickets, _ = start(browser, datagrams=True, **options)
+        page.wait_for_function("viewerTest.reads.includes('video')")
+        expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS（已从 MoQ 回退）", timeout=6000)
+        expect(page.locator("#screen")).to_be_visible()
+        assert tickets == ["POST"] and page.evaluate("viewerTest.closes") == 1
+        if options.get("delta_only"):
+            assert page.evaluate("viewerTest.videoPackets") > 10
+        assert not errors, errors
+        page.close()
+
+
+def manual_datagram_selection_preserves_stream_only_rooms(browser):
+    page, errors, _, _ = start(browser)
+    expect(page.locator("#screen")).to_be_visible()
     page.locator("#openPanel").click()
     page.locator("#mediaTransport").select_option("datagram")
     expect(page.locator("#videoTransportStatus")).to_have_text("MoQ")
-    assert not errors,errors
+    assert not errors, errors
     page.close()
 
 
@@ -152,10 +202,10 @@ if __name__ == "__main__":
             executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             headless=True, args=["--no-proxy-server"],
         )
-        blocked_udp_falls_back_without_blocking_home(browser)
-        audio_stays_on_moq_when_video_stalls(browser)
-        datagram_preference_uses_catalog_and_preserves_stream_only_rooms(browser)
+        for case in (automatic_uses_datagram_and_allows_manual_https,
+                     automatic_skips_moq_without_support, automatic_falls_back_if_catalog_has_no_datagram,
+                     blocked_udp_falls_back_without_blocking_home, automatic_falls_back_when_no_picture_is_decoded,
+                     audio_stays_on_moq_when_video_stalls, manual_datagram_selection_preserves_stream_only_rooms):
+            case(browser)
+            print("PASS", case.__name__, flush=True)
         browser.close()
-    print("PASS blocked_udp_falls_back_without_blocking_home")
-    print("PASS audio_stays_on_moq_when_video_stalls")
-    print("PASS datagram_preference_uses_catalog_and_preserves_stream_only_rooms")

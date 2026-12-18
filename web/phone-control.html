@@ -70,8 +70,8 @@
             </form>
             <p class="hint" id="credentialHint">填写控制端令牌，或打开手机提供的完整控制链接。</p>
             <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
-            <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
-            <p class="hint">MoQ 会优先使用所选传输；当前来源不支持时尝试另一种 MoQ 传输。主画面或主音频播放失败时可自动回退 HTTPS。</p>
+            <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="auto">自动（优先 MoQ Datagram）</option><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
+            <p class="hint">自动档在支持时优先使用 MoQ Datagram。主画面未能及时显示或播放失败时切换 HTTPS；也可手动选择传输。</p>
             <label class="setting-row" for="videoSource" hidden><span>视频来源</span><select id="videoSource"></select></label>
             <label class="setting-row" for="audioSource" hidden><span>音频来源</span><select id="audioSource"></select></label>
             <div class="setting-row"><span>播放声音</span><button id="sound" class="secondary-button" type="button" disabled aria-pressed="false">开启声音</button></div>

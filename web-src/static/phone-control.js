@@ -2,6 +2,7 @@ import { readRecords, mediaPacket, tapPoint, VideoLatency } from "./phone-stream
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
+const mediaTransport = $("mediaTransport");
 let session = null;
 let pointer = null, feedbackTimer = null, panelTrigger = null;
 let displayRatio = null, focusMode = false, orientationFocus = false, landscapeView = false, viewRotation = 0;
@@ -189,7 +190,8 @@ function stopMoq(s) {
     if (current(s)) updateMediaSources(s);
 }
 function wantsMoq(s) {
-    return $("mediaTransport").value !== "https" && supportedMoq && s.capabilities?.mediaMoqSupported;
+    if (!supportedMoq || !s.capabilities?.mediaMoqSupported || mediaTransport.value === "https") return false;
+    return mediaTransport.value !== "auto" || (supportedVideo && s.capabilities.mediaDatagramSupported);
 }
 function updateMediaSources(s) {
     const tracks = s.catalog?.tracks ?? [];
@@ -313,11 +315,19 @@ async function readMedia(s, media, kind, accept, gap, fallback, onTrack) {
     let backedOff = false;
     let primary = true;
     if (tryMoq) {
+        const automatic = mediaTransport.value === "auto";
+        media.autoMoq = automatic;
         const attempt = new AbortController();
         const cancel = () => attempt.abort();
-        const stop = () => clearTimeout(timer);
+        const stop = () => { clearTimeout(timer); timer = undefined; };
         const arm = () => { stop(); timer = setTimeout(cancel, MOQ_MEDIA_MS); };
         let timer;
+        let waitingForPicture = automatic && kind === "video";
+        if (waitingForPicture) media.pictureReady = () => {
+            waitingForPicture = false;
+            media.pictureReady = null;
+            arm();
+        };
         signal.addEventListener("abort", cancel, { once: true });
         media.failMoq = cancel;
         media.transport = "moq";
@@ -327,22 +337,25 @@ async function readMedia(s, media, kind, accept, gap, fallback, onTrack) {
             const viewer = await untilAbort(getMoq(s), attempt.signal);
             await untilAbort(viewer.read(kind, attempt.signal, async (packet, track) => {
                 attempt.signal.throwIfAborted();
-                arm();
+                if (!waitingForPicture) arm();
                 indicator.textContent = track.transport === "datagram" ? "MoQ Datagram" : "MoQ";
                 await accept(packet, packet.byteLength);
             }, gap, {
                 selection: {
-                    preference: () => $("mediaTransport").value === "datagram" ? "datagram" : "stream",
+                    preference: () => mediaTransport.value === "moq" ? "stream" : "datagram",
                     source: kind => s.source[kind],
                     events: s.mediaSelection,
                 },
                 onTrack(track) {
                     if (attempt.signal.aborted) return;
-                    stop();
                     if (track) {
-                        arm();
                         primary = track.primary;
-                    }
+                        if (automatic && primary && track.transport !== "datagram") {
+                            cancel();
+                            return;
+                        }
+                        if (!waitingForPicture || timer === undefined) arm();
+                    } else if (!automatic || s.source[kind]) stop();
                     indicator.textContent = track ? "正在订阅 MoQ…" : "等待媒体来源…";
                     onTrack(track);
                 },
@@ -358,8 +371,10 @@ async function readMedia(s, media, kind, accept, gap, fallback, onTrack) {
             signal.removeEventListener("abort", cancel);
             media.transport = null;
             media.failMoq = null;
+            media.pictureReady = null;
         }
         if (signal.aborted) return;
+        if (automatic && s.video?.transport !== "moq" && s.audio?.transport !== "moq") stopMoq(s);
         fallback();
     }
     onTrack({primary:true});
@@ -547,13 +562,18 @@ async function video(s) {
                 if (!active() || v.transport !== transport) return;
                 if (!support.supported) throw new Error("浏览器不支持该 H.264 格式");
                 const decoder = new VideoDecoder({
-                    error: fail,
+                    error(error) {
+                        if (!active() || v.decoder !== decoder) return;
+                        if (v.autoMoq && v.primary && v.failMoq) v.failMoq();
+                        else fail(error);
+                    },
                     output(frame) {
                         try {
                             const m = v.metadata.get(frame.timestamp);
                             v.metadata.delete(frame.timestamp);
                             if (active() && v.decoder === decoder && m && performance.now() - m.receivedAt < 1000) {
                                 showPicture(s, frame, {...m, controllable:v.primary}, v.primary ? v.latency : null);
+                                v.pictureReady?.();
                                 setStatus(v.primary ? "视频已连接 · 通过 Hub 中继 · 点击画面可操作" :
                                     "视频已连接 · 此来源仅供观看");
                             }
@@ -634,13 +654,15 @@ async function connect({ token, room }) {
         s.capabilities = capabilities;
         s.instanceId = capabilities.instanceId;
         updateActions();
-        $("mediaTransport").options[1].disabled = !supportedMoq || !capabilities.mediaMoqSupported;
-        $("mediaTransport").options[2].disabled = $("mediaTransport").options[1].disabled;
-        if ($("mediaTransport").options[1].disabled) $("mediaTransport").value = "https";
+        const moqAvailable = supportedMoq && capabilities.mediaMoqSupported;
+        for (const option of mediaTransport.options) {
+            if (option.value === "moq" || option.value === "datagram") option.disabled = !moqAvailable;
+        }
+        if (mediaTransport.selectedOptions[0].disabled) mediaTransport.value = "auto";
         $("connectForm").hidden = true;
         $("credentialHint").hidden = true;
         panel.close();
-        if (wantsMoq(s)) void getMoq(s);
+        if (mediaTransport.value !== "auto" && wantsMoq(s)) void getMoq(s);
         updateMediaSources(s);
         s.watchdog = setInterval(() => {
             if (s.video && !s.video.waitingCatalog && performance.now() - s.lastFrame > 6000) {
@@ -674,12 +696,13 @@ $("mode").addEventListener("change", () => {
     $("modeSummary").textContent = `中继 · ${$("mode").value === "video" ? "视频" : "截图"}`;
     if (session?.capabilities) void setMode(session);
 });
-$("mediaTransport").addEventListener("change", () => {
+mediaTransport.addEventListener("change", () => {
     const s = session;
     if (!s?.capabilities) return;
     const useMoq = wantsMoq(s);
+    const automatic = mediaTransport.value === "auto";
     if (useMoq) {
-        void getMoq(s);
+        if (!automatic) void getMoq(s);
         if (s.autoSnapshot && supportedVideo) {
             s.autoSnapshot = false;
             $("mode").value = "video";
@@ -688,11 +711,12 @@ $("mediaTransport").addEventListener("change", () => {
     } else {
         stopMoq(s);
     }
-    if (s.audio && (!useMoq || s.audio.transport !== "moq")) {
+    const needsRestart = media => !useMoq || media?.transport !== "moq" || media.autoMoq !== automatic;
+    if (s.audio && needsRestart(s.audio)) {
         stopAudio(s);
         void startAudio(s);
     }
-    if ($("mode").value === "video" && (!useMoq || s.video?.transport !== "moq")) void setMode(s);
+    if ($("mode").value === "video" && needsRestart(s.video)) void setMode(s);
     updateMediaSources(s);
 });
 for (const kind of ["video", "audio"]) {
