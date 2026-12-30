@@ -97,3 +97,41 @@ python3 tests/integration/weaknet_benchmark/cdn_fixed.py \
 每轮核对 Hub 输出的实际窗口值、接收器哈希和固定源哈希。
 主要指标沿用 200 ms 及时帧率和时间加权画面新鲜度，同时报告完整停顿、零画面和迟到帧，
 不能用延长修复窗口后少量成功帧的 P95 代替整段播放体验。
+
+下行单片纠错实验（只影响测试 Hub 和显式替换的浏览器包）：
+
+```sh
+node tests/integration/weaknet_benchmark/xor-bundle.mjs /outside/checkout/xor.js
+python3 tests/integration/weaknet_benchmark/cdn_sender.py \
+  --agent-root /path/to/ai-control-agent --clip-dir /path/to/fixed-source-report \
+  --output /path/to/new-results --cases clean iid1 iid5 burst1 both_iid1 \
+  --seeds 1103 1129 1151 --modes stream baseline xor12 --xor-bundle /outside/checkout/xor.js
+```
+
+每帧按最多 12 片分组；大帧交错分组，每组额外一个 XOR 校验对象。首发数据片不等校验，
+过期、缺原片或路径大小不足时不强发校验。接收器只有在同一组恰好缺一片时恢复，按 PTS 和 SHA-256
+验证交给解码器的原 AU。校验片和选择性补发都消耗真实拥塞预算。可选 `--one-erasure`
+仅用于确定性机制检查：在两臂的同一接收位置删去指定原片，不能用它代替 UDP 网损测评。
+比较时必须分开公布已画帧延迟、全观看窗画面新鲜时间、>200 ms 停顿、额外字节及无效轮数。
+
+完整参考帧预算实验使用 `cdn_sender.py --modes stream baseline budget-gate`，接收器保持普通
+200 ms / 16 帧版本。`budget-gate` 只编译在测试 Hub：先检查同 AU 的全部分片已在共享缓存中，
+按片号交出不可变原片；每观看者根据最近 250 ms 的首发字节 / 时间、乘 0.8 余量，估算能否在
+入缓存后 140 ms 内发完整 AU。首次或空闲后 IDR 允许探测；预计发不完或已部分过期则停止
+该参考链，等待新 IDR。不改变源帧、源码率、GOP，也不添加副本或校验。
+回调没有 ACK 带宽、在途字节或远端缺片信息，这个估计只反映交给 QUIC 的机会；
+预留 60 ms 不保证实际端到端 ≤200 ms。完整帧等待可能增加延迟，不能据此声称可靠保护已完成。
+候选必须单独使用新目录，与同期普通两臂按场景 / 种子配对。`CDN_BUDGET_PROBE` 记录
+接纳 / 拒绝 AU、断链次数和首发字节；上线仍看整段新鲜时间、完整卡顿及单种子退步。
+
+2026-12-16 的四工况、三种子、三臂预算矩阵已完成：41 次尝试、36 个有效组合，
+5 次源时序无效单列并补测，12 轮零绘制保留。候选没有弱网场景取得三种子全部同向改善；
+burst1 / seed 73 的新鲜时间相对普通 Datagram 下降 17.11 pp，因此未默认启用或部署。
+short_queue 虽减少下行字节，两种 Datagram 三轮均无绘制。该结果与其他主机 / 批次不混算，
+也不能把有效采样完成表述为全量 E2E 体验通过。完整报告和原始资料保存在仓库外。
+
+若子进程无法写 Cargo 缓存，先单独完成发布器和 Hub 测试构建，再给 `cdn_fixed.py` 或
+`cdn_sender.py` 传 `--publisher-bin /path/to/debug/examples/cdn_replay`
+和 `--hub-test-bin /path/to/debug/deps/camera_hub-<hash>`。后一项必须是启用
+`remote-control` 的测试二进制，不是普通 Hub。两项均为可选，默认构建入口保持原样。
+运行器仍每轮启动独立进程、证书和房间，结果记录二进制 SHA-256；源码变化后必须重新构建。

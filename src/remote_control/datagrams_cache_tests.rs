@@ -28,7 +28,7 @@ unsafe impl GlobalAlloc for CountAllocations {
 #[global_allocator]
 static TEST_ALLOCATOR: CountAllocations = CountAllocations;
 
-fn fragment(id: u32, index: u16, count: u16, key: bool) -> datagram::Datagram {
+pub(super) fn fragment(id: u32, index: u16, count: u16, key: bool) -> datagram::Datagram {
     let mut b = BytesMut::new();
     b.put_u32(id);
     b.put_u16(index);
@@ -60,6 +60,26 @@ fn take(reader: &mut Reader) -> datagram::Datagram {
         Poll::Ready(Ok(Some(p))) => p,
         _ => panic!("expected a fresh fragment"),
     }
+}
+
+#[test]
+fn xor_probe_sends_one_distinct_check_shard_after_originals_and_preserves_short_tail() {
+    let shared=kio::Shared::new(Cache::default());
+    let mut reader=video_reader(shared.clone(),1);
+    reader.probe=experiments::Probe::new(experiments::Policy::Xor12);
+    let now=Instant::now();
+    for part in 0..3 {shared.lock().push(media::Kind::Video,fragment(1,part,3,true),now);}
+    for part in 0..3 {assert_eq!(take(&mut reader).timestamp.value(),65536+part);}
+    let check=match reader.poll_datagram(&kio::Waiter::noop(),1060,None) {
+        Poll::Ready(Ok(Some(p)))=>p,_=>panic!("missing parity")
+    };
+    assert_eq!(check.timestamp.value(),65536+0x8000);
+    assert_eq!(&check.payload[4..9],&[0x80,0,0,3,3]);
+    assert_eq!(&check.payload[17..22],&[0,3,7,7,7]);
+    assert!(check.payload[22..].iter().all(|x|*x==0));
+    assert_eq!(reader.sequence,4);
+    assert!(reader.repair(check.timestamp.value(),1060,now).is_none());
+    assert!(reader.poll_datagram(&kio::Waiter::noop(),1060,None).is_pending());
 }
 
 #[test]

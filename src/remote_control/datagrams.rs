@@ -371,6 +371,11 @@ impl datagram::Source for Reader {
         #[cfg(test)]
         if replica {
             if packet.packet.payload.len() > max {
+                // Optional parity is two bytes larger than an original. A
+                // reduced path MTU must not end the ordinary subscription.
+                if packet.packet.payload[8] & 2 != 0 {
+                    return self.poll_datagram(waiter, max, None);
+                }
                 return Poll::Ready(Err(moq_net_v22::StreamError::FrameTooLarge.into()));
             }
             return Poll::Ready(Ok(Some(packet.packet)));
@@ -385,7 +390,16 @@ impl datagram::Source for Reader {
             }
             self.pressure.sent.fetch_add(1, Relaxed);
         }
-        self.sequence = packet.sequence + 1;
+        #[cfg(test)]
+        {
+            // Whole-frame probes can reorder cached fragments; keep repair eligibility
+            // at the greatest admission sequence already handed to this viewer.
+            self.sequence = self.sequence.max(packet.sequence + 1);
+        }
+        #[cfg(not(test))]
+        {
+            self.sequence = packet.sequence + 1;
+        }
         if packet.packet.payload.len() > max {
             return Poll::Ready(Err(moq_net_v22::StreamError::FrameTooLarge.into()));
         }

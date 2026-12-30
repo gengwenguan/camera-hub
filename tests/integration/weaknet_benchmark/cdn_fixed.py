@@ -5,6 +5,7 @@ See README.md for input files. Does not require a device, existing room, secret 
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import math
@@ -432,7 +433,12 @@ def trial(dest, case, seed, proto, chrome, work, cfg, mf, units, upstream, recei
                 (receiver_bundle or hub / "web/generated/relay-moq.js").read_bytes()).hexdigest()
             v["measurementBoundary"] = "scheduled encoded AU publication to Canvas draw (encoding excluded)"
             v["relayPolicy"] = os.environ.get("CDN_FIXED_POLICY", "baseline")
+            if v["relayPolicy"] == "xor12":
+                v["xorStats"] = page.evaluate("window.cdnXorStats || null")
+            if receiver_bundle:
+                v["receiverErasureControl"] = page.evaluate("window.xorInjectedErasures || 0")
             v["relayAgeMs"] = int(os.environ.get("CDN_FIXED_AGE_MS", "200"))
+            v["fixtureBinaries"] = cfg["fixtureBinaries"]
             dest.write_text(json.dumps(v, ensure_ascii=False))
             print(
                 "OK",
@@ -482,11 +488,20 @@ def run(args):
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     native = args.agent_root.resolve() / "moq/native"
-    subprocess.run(
-        ["cargo", "+1.95.0", "build", "--locked", "--example", "cdn_replay"],
-        cwd=native,
-        check=True,
-    )
+    if args.publisher_bin:
+        publisher = args.publisher_bin.resolve(strict=True)
+    else:
+        subprocess.run(
+            ["cargo", "+1.95.0", "build", "--locked", "--example", "cdn_replay"],
+            cwd=native,
+            check=True,
+        )
+        target = Path(os.environ.get("CARGO_TARGET_DIR", str(native / "target")))
+        publisher = (target / "debug/examples/cdn_replay").resolve(strict=True)
+    if args.hub_test_bin:
+        args.hub_test_bin = args.hub_test_bin.resolve(strict=True)
+    assert publisher.is_file() and os.access(publisher, os.X_OK)
+    assert not args.hub_test_bin or (args.hub_test_bin.is_file() and os.access(args.hub_test_bin, os.X_OK))
     with tempfile.TemporaryDirectory(prefix="fixed-cdn-") as tmp:
         w = Path(tmp)
         (w / "clip.bin").write_bytes(clip)
@@ -503,7 +518,8 @@ def run(args):
 
         try:
             spawn(
-                [
+                ([str(args.hub_test_bin), "fixed_cdn_reference_server", "--ignored", "--nocapture"]
+                 if args.hub_test_bin else [
                     "cargo",
                     "+1.95.0",
                     "test",
@@ -514,20 +530,24 @@ def run(args):
                     "--",
                     "--ignored",
                     "--nocapture",
-                ],
+                ]),
                 hub,
                 dict(os.environ, CDN_REPLAY_DIR=tmp),
                 "hub.log",
             )
             until(lambda: (w / "access.private.json").exists(), 240)
             cfg = json.loads((w / "access.private.json").read_text())
+            cfg["fixtureBinaries"] = {
+                "publisherSha256": hashlib.sha256(publisher.read_bytes()).hexdigest(),
+                "hubTestSha256": (hashlib.sha256(args.hub_test_bin.read_bytes()).hexdigest()
+                                  if args.hub_test_bin else None),
+            }
             up = lh.Flow("127.0.0.1", cfg["devicePort"])
             (w / "publisher.private.json").write_text(
                 json.dumps({**cfg, "devicePort": up.port})
             )
-            target = Path(os.environ.get("CARGO_TARGET_DIR", str(native / "target")))
             spawn(
-                [str((target / "debug/examples/cdn_replay").resolve()), tmp],
+                [str(publisher), tmp],
                 native,
                 dict(os.environ),
                 "origin.log",
@@ -593,8 +613,19 @@ if __name__ == "__main__":
     a.add_argument("--candidate-bundle", type=Path, help="Add a third Datagram arm, rotating run order.")
     a.add_argument("--continue-on-error", action="store_true",
                    help="Record unsuccessful trials and their phase in excluded.jsonl; playback failures must be reported.")
+    a.add_argument("--publisher-bin", type=Path, help="Reuse an explicitly built cdn_replay; skips Cargo build.")
+    a.add_argument("--hub-test-bin", type=Path, help="Reuse an explicitly built camera-hub test harness; skips Cargo test startup.")
     a.add_argument(
         "--chrome",
         default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     )
-    run(a.parse_args())
+    args = a.parse_args()
+    # Separate test rooms isolate network state, not the local capture clock or
+    # Chrome decoder scheduler. Serialize live trials for this user on this host.
+    lock = Path(tempfile.gettempdir()) / f"camera-hub-cdn-measure-{os.getuid()}.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        run(args)
+    finally:
+        os.close(fd)

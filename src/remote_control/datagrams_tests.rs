@@ -3,8 +3,8 @@ use moq_net_v22::datagram;
 use std::task::{Poll, ready};
 
 #[derive(Clone, Default)]
-struct Feed {
-    queue: kio::Shared<std::collections::VecDeque<datagram::Datagram>>,
+pub(super) struct Feed {
+    pub(super) queue: kio::Shared<std::collections::VecDeque<datagram::Datagram>>,
 }
 impl datagram::SourceFactory for Feed {
     fn subscribe(&self) -> Box<dyn datagram::Source> {
@@ -31,7 +31,7 @@ impl datagram::Source for Feed {
         Poll::Ready(Ok(self.queue.lock().pop_front()))
     }
 }
-fn fragments(id: u32, pts: u64, payload: &Bytes) -> Vec<datagram::Datagram> {
+pub(super) fn fragments(id: u32, pts: u64, payload: &Bytes) -> Vec<datagram::Datagram> {
     let count = payload.len().div_ceil(983) as u16;
     payload
         .chunks(983)
@@ -94,7 +94,7 @@ async fn publishing_datagrams(
         .await;
     (phone, v, feed, a)
 }
-async fn demand_packet(track: &mut datagram::Producer, wanted: bool) {
+pub(super) async fn demand_packet(track: &mut datagram::Producer, wanted: bool) {
     tokio::time::timeout(WAIT, async {
         while track.priority().is_some() != wanted {
             track.priority_changed().await;

@@ -4,6 +4,10 @@ use super::*;
 
 const COPY_BYTES: usize = 48 * 1024;
 const COPY_DEADLINE: Duration = Duration::from_millis(160);
+#[path = "datagrams_xor_probe.rs"]
+mod xor;
+#[path = "datagrams_budget_probe.rs"]
+mod budget;
 
 pub(super) fn video_age() -> Duration {
     static VALUE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
@@ -25,6 +29,8 @@ pub(super) enum Policy {
     KeyCopy,
     GopGate,
     GuardedCopy,
+    Xor12,
+    BudgetGate,
 }
 
 #[derive(Clone, Default)]
@@ -38,6 +44,8 @@ pub(super) struct Probe {
     copies: VecDeque<Stored>,
     copy_bytes: usize,
     copied: bool,
+    parity: Option<Stored>,
+    budget: budget::Budget,
     stats: [u64; 3], // original packets, replicas, abandoned dependent packets
 }
 
@@ -51,6 +59,8 @@ impl Probe {
                 Ok("key-copy") => Policy::KeyCopy,
                 Ok("gop-gate") => Policy::GopGate,
                 Ok("guarded-copy") => Policy::GuardedCopy,
+                Ok("xor12") => Policy::Xor12,
+                Ok("budget-gate") => Policy::BudgetGate,
                 _ => panic!("unknown CDN_FIXED_POLICY"),
             }
         };
@@ -82,6 +92,11 @@ impl Probe {
         cursor: &mut u64,
         now: Instant,
     ) -> Option<(Stored, bool)> {
+        if self.policy == Policy::BudgetGate {
+            let packet = self.budget.take(cache, cursor, now)?;
+            self.stats[0] += 1;
+            return Some((packet, false));
+        }
         if cache.key_floor > self.key {
             self.key = cache.key_floor;
             self.parts = [0; 5];
@@ -91,6 +106,13 @@ impl Probe {
             self.copies.clear();
             self.copy_bytes = 0;
             self.copied = false;
+            self.parity = None;
+        }
+        if let Some(p) = self.parity.take()
+            && now.saturating_duration_since(p.at) < COPY_DEADLINE
+        {
+            self.stats[1] += 1;
+            return Some((p,true));
         }
         if self.copy() && self.complete && !self.copied {
             while let Some(packet) = self.copies.pop_front() {
@@ -149,6 +171,9 @@ impl Probe {
                 }
             }
             self.stats[0] += 1;
+            if self.policy == Policy::Xor12 {
+                self.parity = xor::parity(cache, packet, now);
+            }
             return Some((packet.clone(), false));
         }
         None
@@ -157,6 +182,12 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
+        if self.policy == Policy::BudgetGate {
+            eprintln!(
+                "CDN_BUDGET_PROBE admitted={} rejected={} broken={} fresh_bytes={}",
+                self.budget.stats[0], self.budget.stats[1], self.budget.stats[2], self.budget.stats[3]
+            );
+        }
         if self.active() && self.stats != [0; 3] {
             eprintln!(
                 "CDN_SENDER_PROBE {:?} original={} replicas={} abandoned={}",
