@@ -423,6 +423,7 @@ function clearPicture(s) {
     s.video?.latency?.clearFrames();
     $("liveLatency").textContent = "—";
     canvas.hidden = true;
+    if ($("emptyBox")) $("emptyBox").hidden = false;
     $("empty").hidden = false;
     $("liveMetrics").hidden = true;
     $("connection").dataset.ready = "false";
@@ -441,6 +442,7 @@ function showPicture(s, image, meta, videoLatency) {
     s.draws.push(s.lastFrame);
     s.draws = s.draws.filter(at => s.lastFrame - at <= 3000);
     canvas.hidden = false;
+    if ($("emptyBox")) $("emptyBox").hidden = true;
     $("empty").hidden = true;
     $("liveMetrics").hidden = false;
     $("resolutionStatus").textContent = `${width} × ${height}`;
