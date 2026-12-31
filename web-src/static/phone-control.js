@@ -649,7 +649,6 @@ async function connect({ token, room }) {
     try {
         const capabilities = await (await request(s, "/status")).json();
         if (!current(s)) return;
-        if (capabilities.evaluation) { openEvaluation(room, token); return; }
         if (!capabilities.connected) throw new Error(errors.device_offline);
         s.capabilities = capabilities;
         s.instanceId = capabilities.instanceId;
@@ -679,12 +678,6 @@ async function connect({ token, room }) {
         }
         await setMode(s);
     } catch (error) { if (current(s)) disconnect(error.message); }
-}
-function openEvaluation(room,token) {
-    const url=new URL("/phone-evaluation",location.origin);
-    if (room) url.searchParams.set("room",room);
-    if (token) url.hash=new URLSearchParams({token}).toString();
-    location.assign(url);
 }
 $("connectForm").addEventListener("submit", event => {
     event.preventDefault();

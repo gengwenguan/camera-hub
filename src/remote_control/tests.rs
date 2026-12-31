@@ -55,7 +55,6 @@ impl Hub {
         ));
         std::fs::create_dir(&dir).unwrap();
         let mut config = Config::parse_from(["camera-hub"]);
-        config.remote_control_eval_port=0;
         config.tls_cert = dir.join("cert.pem");
         config.tls_key = dir.join("key.pem");
         config.certificates_config_file = dir.join("certificates.json");
@@ -103,8 +102,6 @@ impl Hub {
             .clone()
             .nest("/off-link", off_link)
             .route("/phone-control", get(crate::web::phone_control))
-            .route("/phone-evaluation",get(crate::web::phone_evaluation))
-            .route("/phone-evaluation.js",get(crate::web::phone_evaluation_app))
             .route("/phone-control.js", get(crate::web::phone_control_app))
             .route("/phone-control.css", get(crate::web::phone_control_style))
             .route("/phone-stream.js", get(crate::web::phone_stream))

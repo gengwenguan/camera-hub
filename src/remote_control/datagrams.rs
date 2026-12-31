@@ -16,13 +16,6 @@ const VIDEO_REPAIR: datagram::RepairOptions = datagram::RepairOptions {
     max_age: AGE,
 };
 
-fn video_age() -> Duration {
-    #[cfg(test)]
-    { experiments::video_age() }
-    #[cfg(not(test))]
-    { AGE }
-}
-
 #[derive(Clone)]
 struct Stored {
     sequence: u64,
@@ -33,10 +26,6 @@ struct Stored {
 #[cfg(test)]
 #[path = "datagrams_cache_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "datagrams_experiments.rs"]
-mod experiments;
 
 #[derive(Default)]
 struct Cache {
@@ -69,7 +58,7 @@ impl Cache {
     }
     fn push(&mut self, kind: media::Kind, packet: datagram::Datagram, now: Instant) {
         let (age, packets, bytes) = if kind == media::Kind::Video {
-            (video_age(), VIDEO_PACKETS, VIDEO_BYTES)
+            (AGE, VIDEO_PACKETS, VIDEO_BYTES)
         } else {
             (AUDIO_AGE, 8, 8 * 1000)
         };
@@ -177,7 +166,7 @@ impl Relay {
                                     validate(kind,&packet,&instance)?;
                                     cache.lock().push(kind,packet,Instant::now());
                                 }
-                                _ = cleanup.tick() => cache.lock().prune(Instant::now(),if kind==media::Kind::Video {video_age()} else {AUDIO_AGE}),
+                                _ = cleanup.tick() => cache.lock().prune(Instant::now(),if kind==media::Kind::Video {AGE} else {AUDIO_AGE}),
                             }
                         }
                         #[allow(unreachable_code)]
@@ -210,10 +199,7 @@ impl Relay {
     pub(super) fn options(&self) -> datagram::SourceOptions {
         datagram::SourceOptions {
             fresh_rank: self.kind.rank(),
-            repair: (self.kind == media::Kind::Video).then_some(datagram::RepairOptions {
-                max_age: video_age(),
-                ..VIDEO_REPAIR
-            }),
+            repair: (self.kind == media::Kind::Video).then_some(VIDEO_REPAIR),
         }
     }
     pub(super) fn take_pressure(&self) -> (u64,u64,u64) {
@@ -241,11 +227,6 @@ impl datagram::SourceFactory for Relay {
         let start = self.cache.read().sequence + 1;
         Box::new(Reader {
             cache: self.cache.clone(),
-            #[cfg(test)]
-            gop_prefix_probe: self.kind == media::Kind::Video
-                && std::env::var_os("CDN_FIXED_GOP_PREFIX6").is_some(),
-            #[cfg(test)]
-            probe: experiments::Probe::from_env(self.kind),
             pressure: self.pressure.clone(),
             kind: self.kind,
             start,
@@ -258,10 +239,6 @@ impl datagram::SourceFactory for Relay {
 #[derive(Clone)]
 struct Reader {
     cache: kio::Shared<Cache>,
-    #[cfg(test)]
-    gop_prefix_probe: bool,
-    #[cfg(test)]
-    probe: experiments::Probe,
     pressure: Arc<Pressure>,
     kind: media::Kind,
     start: u64,
@@ -290,7 +267,7 @@ impl Reader {
         let stored = cache.queue.iter().find(|p| {
             (self.start..self.sequence).contains(&p.sequence) && p.packet.timestamp.value() == id
         })?;
-        if now.saturating_duration_since(stored.at) >= video_age()
+        if now.saturating_duration_since(stored.at) >= AGE
             || stored.packet.payload.len() > max
         {
             return None;
@@ -324,37 +301,19 @@ impl datagram::Source for Reader {
         }
         let now = Instant::now();
         let age = if self.kind == media::Kind::Video {
-            video_age()
+            AGE
         } else {
             AUDIO_AGE
         };
         let mut selected = None;
         let cursor = self.sequence;
-        #[cfg(test)]
-        let mut replica = false;
         let guard = ready!(self.cache.poll(waiter, |cache| {
             if cache.closed {
                 return Poll::Ready(());
             }
-            #[cfg(test)]
-            if self.probe.active() {
-                if let Some((packet, copied)) = self.probe.take(cache, &mut self.sequence, now) {
-                    selected = Some(packet);
-                    replica = copied;
-                    return Poll::Ready(());
-                }
-                return Poll::Pending;
-            }
-            let entries = cache.queue.iter();
-            // Benchmark ablation only: restrict one reader, never the shared ingress.
-            #[cfg(test)]
-            let entries = entries.filter(|p| {
-                let key = u64::from(cache.key_floor);
-                !self.gop_prefix_probe
-                    || (key != 0 && (key..key + 6).contains(&(p.packet.timestamp.value() >> 16)))
-            });
-            let mut entries = entries;
-            selected = entries
+            selected = cache
+                .queue
+                .iter()
                 .find(|p| p.sequence >= self.sequence && now.duration_since(p.at) < age)
                 .cloned();
             if selected.is_some() {
@@ -368,18 +327,6 @@ impl datagram::Source for Reader {
         }
         drop(guard);
         let packet = selected.expect("ready cache packet");
-        #[cfg(test)]
-        if replica {
-            if packet.packet.payload.len() > max {
-                // Optional parity is two bytes larger than an original. A
-                // reduced path MTU must not end the ordinary subscription.
-                if packet.packet.payload[8] & 2 != 0 {
-                    return self.poll_datagram(waiter, max, None);
-                }
-                return Poll::Ready(Err(moq_net_v22::StreamError::FrameTooLarge.into()));
-            }
-            return Poll::Ready(Ok(Some(packet.packet)));
-        }
         if self.kind == media::Kind::Video {
             use std::sync::atomic::Ordering::Relaxed;
             if packet.sequence > cursor {
@@ -390,16 +337,7 @@ impl datagram::Source for Reader {
             }
             self.pressure.sent.fetch_add(1, Relaxed);
         }
-        #[cfg(test)]
-        {
-            // Whole-frame probes can reorder cached fragments; keep repair eligibility
-            // at the greatest admission sequence already handed to this viewer.
-            self.sequence = self.sequence.max(packet.sequence + 1);
-        }
-        #[cfg(not(test))]
-        {
-            self.sequence = packet.sequence + 1;
-        }
+        self.sequence = packet.sequence + 1;
         if packet.packet.payload.len() > max {
             return Poll::Ready(Err(moq_net_v22::StreamError::FrameTooLarge.into()));
         }

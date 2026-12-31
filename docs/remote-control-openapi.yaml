@@ -22,7 +22,6 @@ paths:
                 required: [rooms, devicePort]
                 properties:
                   devicePort: {type: integer, minimum: 1, maximum: 65535, description: 设备 MoQT UDP 端口}
-                  evaluationPort: {type: integer, nullable: true, description: 仅创建评测专用房间时监听}
                   rooms:
                     type: array
                     items: {$ref: '#/components/schemas/RoomStatus'}
@@ -169,69 +168,6 @@ paths:
         '501': {description: clock_not_supported，设备未声明视频校时能力}
         '503': {description: device_offline，设备离线}
         '504': {description: clock_timeout，1 秒内无有效回执；控制连接继续可用}
-        default: {$ref: '#/components/responses/Problem'}
-  /rooms/{roomId}/evaluation:
-    x-relay-capability: evaluation
-    parameters: [{$ref: '#/components/parameters/RoomId'}]
-    get:
-      operationId: getEvaluationStatus
-      responses:
-        '200':
-          description: 评测 UDP 入口及设备就绪状态
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [port, deviceReady, repairConfigurable, busy]
-                properties:
-                  port: {type: integer}
-                  deviceReady: {type: boolean}
-                  repairConfigurable: {type: boolean}
-                  busy: {type: boolean}
-        default: {$ref: '#/components/responses/Problem'}
-    post:
-      operationId: reserveEvaluation
-      description: 预留评测房间。配置第一跳补发并等待手机确认（旧版只允许固件默认）。返回仅供本轮、仅限评测 UDP 端口的单次观看票据。预留 30 秒过期；此时尚未施加网损。
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/EvaluationProfile'}
-      responses:
-        '200':
-          description: 使用独立 HTTPS 管理本轮；将票据放入 WebTransport 的 MoQT SETUP
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [runId, ticket, port, path, namespace, catalogTrack, instanceId, upstreamRepairMode]
-                properties:
-                  runId: {type: string}
-                  ticket: {type: string}
-                  port: {type: integer}
-                  path: {type: string}
-                  namespace: {type: string}
-                  catalogTrack: {type: string}
-                  instanceId: {type: string}
-                  upstreamRepairMode: {enum: [notApplicable, firmwareDefault, 'on', 'off']}
-        '409': {description: 非评测房间、设备未就绪或已有一轮正在进行}
-        default: {$ref: '#/components/responses/Problem'}
-  /rooms/{roomId}/evaluation/{run}:
-    x-relay-capability: evaluation
-    parameters: [{$ref: '#/components/parameters/RoomId'}]
-    post:
-      operationId: beginEvaluation
-      parameters: [{$ref: '#/components/parameters/EvaluationRun'}]
-      description: 完成无损校时、鉴权和目录发现后，对这一对 UDP 连接启用四个方向的网损。
-      responses:
-        '200': {$ref: '#/components/responses/EvaluationReport'}
-        default: {$ref: '#/components/responses/Problem'}
-    delete:
-      operationId: stopEvaluation
-      parameters: [{$ref: '#/components/parameters/EvaluationRun'}]
-      description: 停止网损、释放本轮观看连接，返回四方向计数；迟到的旧 runId 不会停止下一轮。
-      responses:
-        '200': {$ref: '#/components/responses/EvaluationReport'}
         default: {$ref: '#/components/responses/Problem'}
   /rooms/{roomId}/media/ticket:
     x-relay-capability: media-moq
@@ -408,34 +344,12 @@ components:
     hubAdmin: {type: apiKey, in: cookie, name: camera_hub_session, description: 仅可信网络可管理房间；复用 Hub 登录}
     roomController: {type: http, scheme: bearer}
   parameters:
-    EvaluationRun:
-      name: run
-      in: path
-      required: true
-      schema: {type: string, pattern: '^[a-f0-9]{32}$'}
     RoomId:
       name: roomId
       in: path
       required: true
       schema: {$ref: '#/components/schemas/Id'}
   responses:
-    EvaluationReport:
-      description: 预热及采样期间的网络包统计，顺序同配置。补发计数是提供给 QUIC 的分片数，不是确认送达数。
-      content:
-        application/json:
-          schema:
-            type: object
-            properties:
-              phase: {enum: [running, stopped, disconnected, expired, disabled, device_changed, repair_failed]}
-              upstreamRepairFragments: {type: integer, nullable: true}
-              downstreamRepairFragments: {type: integer}
-              directions:
-                type: array
-                minItems: 4
-                maxItems: 4
-                items:
-                  type: object
-                  additionalProperties: {type: integer, minimum: 0}
     ActionResult:
       description: 原样返回设备执行结果；status 为 completed 表示执行完成，仍需重新观察画面。
       content:
@@ -453,34 +367,6 @@ components:
             properties:
               code: {type: string}
   schemas:
-    EvaluationProfile:
-      type: object
-      additionalProperties: false
-      required: [directions, seed, protocol, repairUp, repairDown, warmupS, durationS, sourceFps, timelyMs]
-      properties:
-        directions:
-          description: 手机→Hub、Hub→手机、浏览器→Hub、Hub→浏览器。lossBp 为万分比；rateKbps 为 0 表示不限速。
-          type: array
-          minItems: 4
-          maxItems: 4
-          items:
-            type: object
-            additionalProperties: false
-            required: [delayMs, jitterMs, lossBp, rateKbps, queueKib]
-            properties:
-              delayMs: {type: integer, minimum: 0, maximum: 3000}
-              jitterMs: {type: integer, minimum: 0, maximum: 1000}
-              lossBp: {type: integer, minimum: 0, maximum: 10000}
-              rateKbps: {type: integer, minimum: 0, maximum: 1000000}
-              queueKib: {type: integer, minimum: 4, maximum: 512}
-        seed: {type: integer, minimum: 0, maximum: 4294967295}
-        protocol: {enum: [stream, datagram]}
-        repairUp: {type: boolean, description: stream 必须为 false}
-        repairDown: {type: boolean, description: stream 必须为 false}
-        warmupS: {type: integer, minimum: 0, maximum: 30}
-        durationS: {type: integer, minimum: 3, maximum: 180}
-        sourceFps: {type: integer, minimum: 1, maximum: 120}
-        timelyMs: {type: integer, minimum: 20, maximum: 3000}
     Point:
       type: object
       required: [x, y]
@@ -505,7 +391,6 @@ components:
       properties:
         roomId: {$ref: '#/components/schemas/Id'}
         deviceId: {$ref: '#/components/schemas/Id'}
-        evaluation: {type: boolean, default: false, description: 创建独立评测房间，每个 Hub 最多一个}
     RoomStatus:
       allOf:
         - {$ref: '#/components/schemas/RoomIdentity'}

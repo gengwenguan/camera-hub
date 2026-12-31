@@ -156,15 +156,14 @@ export async function open({ url, namespace, catalogTrack, ticket, signal, reque
         return {
             observe,
             closed: closed.signal,
-            async read(kind, signal, accept, gap, {preference, sourceId, onTrack, selection, strict=false}) {
+            async read(kind, signal, accept, gap, {preference, sourceId, onTrack, selection}) {
                 const lifetime = AbortSignal.any([signal, closed.signal]);
                 let selected, ready = false, change = new AbortController();
                 const refresh = () => {
                     if (!snapshot) return;
-                    let next = selectTrack(snapshot.tracks, kind,
+                    const next = selectTrack(snapshot.tracks, kind,
                         selection ? selection.preference() : preference,
                         selection ? selection.source(kind) : sourceId);
-                    if (strict && next?.transport !== preference) next=undefined;
                     if (ready && next?.name === selected?.name) return;
                     ready = true;
                     selected = next;

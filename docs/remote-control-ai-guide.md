@@ -61,10 +61,6 @@ Hub 0.6.14 与支持 `adaptiveVideoBitrate` 的设备在单人观看主 Datagram
 
 ## HTTP 示例
 
-弱网评测限管理员创建的专用房间。仅在房间返回 `evaluation:true` 且用户要求评测时，
-使用房间契约的 `/evaluation` 和本轮 `/evaluation/{run}`，或打开 `/phone-evaluation`。
-普通房间不会开放这些操作。评测不向普通视频接口回退，runId 与观看票据只用于本轮。
-
 把源站和令牌替换为提供者给出的值；不要禁用 TLS 证书验证。
 
 ```sh

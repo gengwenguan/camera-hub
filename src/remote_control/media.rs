@@ -175,7 +175,6 @@ async fn open(
     let (link, mut closing) = {
         let registry = service.registry.lock().unwrap();
         let room = authorized_room(&registry.rooms, id, headers)?;
-        if room.evaluation { return Err(ApiError(StatusCode::CONFLICT,"evaluation_ticket_required")); }
         let link = room.link.as_ref().ok_or(OFFLINE)?;
         (link.clone(), link.close.subscribe())
     };

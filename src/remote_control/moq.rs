@@ -64,24 +64,17 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
             _ = viewers.join_next(), if !viewers.is_empty() => continue,
             _ = controllers.join_next(), if !controllers.is_empty() => continue,
         };
-        let forwarded = service.eval_peer(request.remote_addr());
         if request.transport() == Transport::WebTransport {
             let control = request.path() == drag::ENDPOINT;
             if (!control && request.path() != viewer::ENDPOINT) || request.query().is_some() {
                 request.reject(SessionError::Unauthorized);
                 continue;
             }
-            let token = request
+            let Some(link) = request
                 .token()
-                .filter(|token| token.kind == moq_net_v22::setup::Token::OUT_OF_BAND);
-            let eval = forwarded.and_then(|addr| token.as_ref().filter(|_| !control)
-                .and_then(|t| service.eval_viewer(addr, &t.value)));
-            let (link, binding) = if let Some((link, guard, repair, count, end)) = eval {
-                (link, Some((guard,repair,count,end)))
-            } else if forwarded.is_none() && let Some(link) = token
-                .and_then(|token| service.viewers.redeem(&token.value, control)) {
-                (link,None)
-            } else {
+                .filter(|token| token.kind == moq_net_v22::setup::Token::OUT_OF_BAND)
+                .and_then(|token| service.viewers.redeem(&token.value, control))
+            else {
                 request.reject(SessionError::Unauthorized);
                 continue;
             };
@@ -101,9 +94,7 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
             };
             sessions.spawn(async move {
                 let _permit = permit;
-                let result = if let Some((_binding, repair, count, end))=binding {
-                    viewer::serve_with_repair(request,link,repair,Some(count),Some(end)).await
-                } else if control {
+                let result = if control {
                     drag::serve(request, link).await
                 } else {
                     viewer::serve(request, link).await
@@ -119,18 +110,10 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
             .flatten()
             .filter(|token| token.kind == moq_net_v22::setup::Token::OUT_OF_BAND)
             .and_then(|token| service.admit(&token.value));
-        let Some(mut who) = who else {
+        let Some(who) = who else {
             request.reject(SessionError::Unauthorized);
             continue;
         };
-        let binding = match (who.evaluation,forwarded) {
-            (false,None)=>None,
-            (true,Some(addr))=>match service.attach_device(addr,&who.room) {
-                Some(g)=>Some(g), None=>{request.reject(SessionError::Unauthorized);continue}
-            },
-            _=>{request.reject(SessionError::Unauthorized);continue}
-        };
-        who.eval_addr=forwarded;
         // Allow a staged replacement for every online room.
         if peers.len() >= MAX_ROOMS * 2 {
             request.reject(SessionError::TooManyRequests);
@@ -138,7 +121,6 @@ pub(super) async fn serve(mut listener: server::Listener, service: Arc<RemoteCon
         }
         let service = service.clone();
         peers.spawn(async move {
-            let _binding=binding;
             if let Err(error) = peer(request, &service, &who).await {
                 tracing::debug!(room = %who.room, %error, "remote control device session ended");
             }
@@ -480,8 +462,6 @@ async fn device_loop(
     media.update(std::mem::take(&mut device.media));
     let link = Arc::new(Link {
         instance: device.instance.clone(),
-        eval_repair: device.actions.eval_repair,
-        eval_addr:who.eval_addr,
         actions: device.actions.clone(),
         close,
         slot: action_slot.clone(),
