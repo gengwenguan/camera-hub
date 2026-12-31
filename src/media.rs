@@ -2,7 +2,7 @@ use crate::settings::HubSettingsStore;
 use anyhow::{Context, Result, bail};
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -94,6 +94,8 @@ impl MediaStore {
         {
             return;
         }
+        let recorder = self.device_recorder(device_id);
+        let _guard = recorder.lock().unwrap_or_else(|error| error.into_inner());
         let loaded = scan_device_index(&self.root.join(device_id).join("record"));
         let mut index = self
             .index
@@ -148,15 +150,13 @@ impl MediaStore {
         }
         let recorder = self.device_recorder(device_id);
         let settings = self.settings.current();
-        let status = {
-            let mut recorder = recorder.lock().unwrap_or_else(|error| error.into_inner());
-            if settings.record_enabled {
-                recorder.write_fragment(data, settings.segment_seconds, true)?;
-            } else {
-                recorder.stop()?;
-            }
-            recorder.status(device_id)
-        };
+        let mut recorder = recorder.lock().unwrap_or_else(|error| error.into_inner());
+        if settings.record_enabled {
+            recorder.write_fragment(data, settings.segment_seconds, true)?;
+        } else {
+            recorder.stop()?;
+        }
+        let status = recorder.status(device_id);
         if status.recording {
             self.update_index_entry(device_id, Path::new(&status.file), status.bytes);
         }
@@ -262,47 +262,42 @@ impl MediaStore {
     }
 
     pub fn clean(&self) -> Result<()> {
-        // Snapshot active paths briefly and release all recorder locks before disk I/O.
-        let recorders: Vec<Arc<Mutex<DeviceRecorder>>> = self
-            .recorders
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        let current = recorders
-            .into_iter()
-            .filter_map(|recorder| {
-                let guard = recorder.lock().unwrap_or_else(|error| error.into_inner());
-                guard.file.is_some().then(|| guard.current.clone())
-            })
-            .collect::<BTreeSet<_>>();
         let settings = self.settings.current();
-        let removed = clean_files(
-            &self.root,
-            &current,
-            settings.retain_days,
-            settings.max_bytes,
-        )?;
-        if !removed.is_empty() {
-            let mut index = self
-                .index
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            for path in removed {
-                if let Some((device_id, date, name)) =
-                    recording_device_key_from_path(&self.root, &path)
-                    && let Some(device_index) = index.get_mut(&device_id)
-                    && let Some(day) = device_index.days.get_mut(&date)
-                {
-                    day.remove(&name);
-                    if day.is_empty() {
-                        device_index.days.remove(&date);
-                    }
+        clean_files(&self.root, settings.retain_days, settings.max_bytes, |path| {
+            self.remove_inactive(path)
+        })
+    }
+
+    fn remove_inactive(&self, path: &Path) -> Option<u64> {
+        let device_id = path.strip_prefix(&self.root).ok()?.iter().next()?.to_str()?;
+        let recorder = self.device_recorder(device_id);
+        // The writer holds this same lock while opening either half of a segment.
+        let guard = recorder.lock().unwrap_or_else(|error| error.into_inner());
+        let primary = if path.extension().is_some_and(|ext| ext == "idx") {
+            path.with_extension("")
+        } else {
+            path.to_owned()
+        };
+        if guard.file.is_some() && guard.current == primary {
+            return None;
+        }
+        // A sidecar that was orphaned during scanning may have acquired a primary.
+        if path != primary && primary.is_file() {
+            return None;
+        }
+        let removed = remove_pair(path)?;
+        if let Some((device_id, date, name)) = recording_device_key_from_path(&self.root, path) {
+            let mut index = self.index.write().unwrap_or_else(|error| error.into_inner());
+            if let Some(device) = index.get_mut(&device_id)
+                && let Some(day) = device.days.get_mut(&date)
+            {
+                day.remove(&name);
+                if day.is_empty() {
+                    device.days.remove(&date);
                 }
             }
         }
-        Ok(())
+        Some(removed)
     }
 }
 
@@ -500,7 +495,7 @@ impl DeviceRecorder {
     fn roll(&mut self, persistent: bool) -> Result<()> {
         self.close_current()?;
         if !self.persistent && !self.current.as_os_str().is_empty() {
-            remove_pair(&self.current);
+            let _ = remove_pair(&self.current);
         }
         let china = Utc::now() + ChronoDuration::hours(8);
         let (directory, name) = if persistent {
@@ -577,7 +572,7 @@ impl DeviceRecorder {
     fn stop(&mut self) -> Result<()> {
         self.close_current()?;
         if !self.persistent && !self.current.as_os_str().is_empty() {
-            remove_pair(&self.current);
+            let _ = remove_pair(&self.current);
             self.current.clear();
         }
         Ok(())
@@ -621,21 +616,18 @@ struct StoredFile {
 
 fn clean_files(
     root: &Path,
-    current: &BTreeSet<PathBuf>,
     retain_days: u64,
     max_bytes: u64,
-) -> Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
+    remove: impl Fn(&Path) -> Option<u64>,
+) -> Result<()> {
     let mut files = Vec::new();
     collect_files(root, &mut files)?;
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(retain_days.saturating_mul(86_400)))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     for file in &files {
-        if file.modified < cutoff && !protected(&file.path, current) {
-            if remove_pair(&file.path) > 0 {
-                removed.push(file.path.clone());
-            }
+        if file.modified < cutoff {
+            let _ = remove(&file.path);
         }
     }
 
@@ -645,22 +637,15 @@ fn clean_files(
     let mut total = files.iter().map(|file| file.size).sum::<u64>();
     let target = max_bytes.saturating_mul(9) / 10;
     if total <= max_bytes {
-        return Ok(removed);
+        return Ok(());
     }
     for file in files {
         if total <= target {
             break;
         }
-        if protected(&file.path, current) {
-            continue;
-        }
-        let freed = remove_pair(&file.path);
-        if freed > 0 {
-            total = total.saturating_sub(freed);
-            removed.push(file.path);
-        }
+        total = total.saturating_sub(remove(&file.path).unwrap_or_default());
     }
-    Ok(removed)
+    Ok(())
 }
 
 fn collect_files(root: &Path, output: &mut Vec<StoredFile>) -> Result<()> {
@@ -704,29 +689,33 @@ fn collect_owned_files(
         if !entry.file_type()?.is_file() || !owned(&entry.file_name().to_string_lossy()) {
             continue;
         }
-        let metadata = entry.metadata()?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        // A segment and its sidecar share one retention date and one deletion.
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "idx") && path.with_extension("").is_file() {
+            continue;
+        }
+        let sidecar_size = if path.extension().is_some_and(|ext| ext == "mp4") {
+            fs::symlink_metadata(path.with_extension("mp4.idx")).map_or(0, |meta| meta.len())
+        } else { 0 };
         output.push(StoredFile {
-            path: entry.path(),
-            size: metadata.len(),
+            path,
+            size: metadata.len().saturating_add(sidecar_size),
             modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         });
     }
     Ok(())
 }
 
-fn protected(path: &Path, current: &BTreeSet<PathBuf>) -> bool {
-    current.iter().any(|item| {
-        path == item || path == PathBuf::from(format!("{}.idx", item.to_string_lossy()))
-    })
-}
-
-fn remove_pair(path: &Path) -> u64 {
+fn remove_pair(path: &Path) -> Option<u64> {
     let size = fs::symlink_metadata(path)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    if fs::remove_file(path).is_err() {
-        return 0;
-    }
+    fs::remove_file(path).ok()?;
     let mut removed = size;
     if path.extension().is_some_and(|extension| extension == "mp4") {
         let index = PathBuf::from(format!("{}.idx", path.display()));
@@ -737,7 +726,7 @@ fn remove_pair(path: &Path) -> u64 {
             removed = removed.saturating_add(size);
         }
     }
-    removed
+    Some(removed)
 }
 
 fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
@@ -944,7 +933,7 @@ mod tests {
         let media = root.join("media");
         fs::create_dir_all(&media).unwrap();
         std::os::unix::fs::symlink(root.join("foreign"), media.join("front")).unwrap();
-        clean_files(&media, &BTreeSet::new(), 7, 1).unwrap();
+        clean_files(&media, 7, 1, remove_pair).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"preserve");
         fs::remove_dir_all(root).unwrap();
     }
@@ -979,14 +968,14 @@ mod tests {
                 .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
                 .unwrap();
         }
-        clean_files(&root, &BTreeSet::new(), 7, u64::MAX).unwrap();
+        clean_files(&root, 7, u64::MAX, remove_pair).unwrap();
         assert!(!root.join(paths[0]).exists());
         assert!(!root.join(paths[1]).exists());
         for name in &paths[2..] {
             assert!(root.join(name).exists(), "deleted foreign file {name}");
         }
         // Non-recording bytes must not count against the recording budget.
-        clean_files(&root, &BTreeSet::new(), 7, 1).unwrap();
+        clean_files(&root, 7, 1, remove_pair).unwrap();
         for name in &paths[2..] {
             assert!(
                 root.join(name).exists(),
@@ -1109,12 +1098,16 @@ mod tests {
         fs::create_dir_all(&old_dir).unwrap();
         let old_file = old_dir.join("20260801_000000.mp4");
         fs::write(&old_file, b"old-data").unwrap();
-        File::options()
-            .write(true)
-            .open(&old_file)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
-            .unwrap();
+        let empty = old_dir.join("20260801_000001.mp4");
+        fs::write(&empty, []).unwrap();
+        for path in [&old_file, &empty] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+                .unwrap();
+        }
 
         let settings = Arc::new(
             HubSettingsStore::load(
@@ -1145,12 +1138,27 @@ mod tests {
 
         store.clean().unwrap();
         assert!(!old_file.exists());
+        assert!(!empty.exists());
+        assert!(store.recordings("front", "20260801").unwrap().is_empty());
         let days = store.record_days("front").unwrap();
         assert_eq!(days.len(), 1);
         assert_eq!(days[0].files, 1);
         let active_list = store.recordings("front", &days[0].date).unwrap();
         assert_eq!(active_list.len(), 1);
         assert!(active_list[0].active);
+
+        // Rotate after the initial listing. The new pair must survive even a
+        // quota too small for either individual segment.
+        store.set_init("front", b"\0\0\0\x08ftyp").unwrap();
+        let latest = store.write_fragment("front", b"\0\0\0\x08moof").unwrap();
+        clean_files(&root, 7, 1, |path| store.remove_inactive(path)).unwrap();
+        let latest = Path::new(&latest.file);
+        assert!(latest.is_file() && latest.with_extension("mp4.idx").is_file());
+        assert_eq!(store.remove_inactive(&latest.with_extension("mp4.idx")), None);
+        let list = store.recordings("front", &days[0].date).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].active);
+        store.write_fragment("front", b"\0\0\0\x08moof").unwrap();
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -11,11 +11,10 @@ use ort::value::TensorRef;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -26,8 +25,6 @@ const FRAME_BYTES: usize = INPUT * INPUT * 3;
 const MAX_DETECTIONS: usize = 10;
 const NMS_IOU_THRESHOLD: f32 = 0.45;
 const YOLOX_STRIDES: [usize; 3] = [8, 16, 32];
-const H264_AUD_NAL: &[u8] = &[0, 0, 0, 1, 0x09, 0xF0];
-const DECODER_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 struct Detection {
@@ -259,7 +256,6 @@ fn run_ai(
     let mut snapshots = BTreeMap::<String, Instant>::new();
     let mut processed = BTreeMap::<String, u32>::new();
     let mut geometries = BTreeMap::<String, FrameGeometry>::new();
-    let mut decoder = PersistentH264Decoder::default();
     let mut input_buf = vec![0f32; FRAME_BYTES];
     while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
@@ -276,17 +272,12 @@ fn run_ai(
             current.snapshot_quality = current_settings.ai_snapshot_quality;
             current.thermal_throttled = thermal_throttled;
             current.host_temperature_c = host_temperature_c;
-            current.persistent_decoder_restarts = decoder.restarts;
         }
         if !current_settings.ai_enabled {
-            decoder.clear();
             sleep_interruptible(&stop, Duration::from_millis(250));
             continue;
         }
         let keyframes = frames.latest_keyframes();
-        let active_devices: std::collections::BTreeSet<&str> =
-            keyframes.iter().map(|(id, _)| id.as_str()).collect();
-        decoder.retain_devices(&active_devices);
         for (device_id, keyframe) in keyframes {
             if stop.load(Ordering::Acquire) {
                 break;
@@ -305,7 +296,7 @@ fn run_ai(
                     .copied()
                     .unwrap_or_else(FrameGeometry::default_vga)
             };
-            let frame = match decoder.decode(&device_id, &keyframe.data, geom) {
+            let frame = match decode_h264_oneshot(&keyframe.data, geom) {
                 Ok(frame) => frame,
                 Err(error) => {
                     update_error(&status, &device_id, error);
@@ -374,7 +365,6 @@ fn run_ai(
             current.last_device_id.clone_from(&device_id);
             current.last_confidence = confidence;
             current.last_inference_ms = inference_ms;
-            current.persistent_decoder_restarts = decoder.restarts;
             if snapshot.is_none() {
                 if let Some(error) = &snapshot_error {
                     current.snapshot_failure_count =
@@ -397,200 +387,7 @@ fn run_ai(
     Ok(())
 }
 
-struct PersistentDecoderProcess {
-    geom: FrameGeometry,
-    primed: bool,
-    child: Child,
-    stdin: ChildStdin,
-    frames: Receiver<Result<Vec<u8>>>,
-    _reader: JoinHandle<()>,
-}
-
-impl PersistentDecoderProcess {
-    fn spawn(geom: FrameGeometry) -> Result<Self> {
-        let filter = geom.pad_filter(INPUT as u32);
-        let mut child = crate::platform::ffmpeg_command()
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "+nobuffer",
-                "-flags",
-                "low_delay",
-                "-threads",
-                "1",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-fpsprobesize",
-                "0",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-fps_mode",
-                "passthrough",
-                "-vf",
-            ])
-            .arg(filter)
-            .args([
-                "-pix_fmt",
-                "bgr24",
-                "-f",
-                "rawvideo",
-                "-flush_packets",
-                "1",
-                "pipe:1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("start persistent FFmpeg AI decoder")?;
-        let stdin = child.stdin.take().context("open persistent FFmpeg stdin")?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("open persistent FFmpeg stdout")?;
-        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
-        let reader = thread::Builder::new()
-            .name("camera-hub-ai-dec-out".to_owned())
-            .spawn(move || {
-                loop {
-                    let mut buf = vec![0u8; FRAME_BYTES];
-                    match stdout.read_exact(&mut buf) {
-                        Ok(()) => {
-                            if tx.send(Ok(buf)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            let _ = tx.send(Err(anyhow::anyhow!(
-                                "persistent FFmpeg stdout closed: {error}"
-                            )));
-                            break;
-                        }
-                    }
-                }
-            })?;
-        Ok(Self {
-            geom,
-            primed: false,
-            child,
-            stdin,
-            frames: rx,
-            _reader: reader,
-        })
-    }
-
-    fn decode_one(&mut self, access_unit: &[u8]) -> Result<Vec<u8>> {
-        let max_writes = if self.primed { 1 } else { 3 };
-        let mut frame = None;
-        for attempt in 0..max_writes {
-            self.stdin
-                .write_all(access_unit)
-                .context("write H264 keyframe to persistent FFmpeg")?;
-            self.stdin
-                .write_all(H264_AUD_NAL)
-                .context("write AUD delimiter to persistent FFmpeg")?;
-            self.stdin.flush().context("flush persistent FFmpeg stdin")?;
-            if self.primed {
-                break;
-            }
-            let wait = if attempt + 1 < max_writes {
-                Duration::from_millis(80)
-            } else {
-                DECODER_READ_TIMEOUT
-            };
-            match self.frames.recv_timeout(wait) {
-                Ok(result) => {
-                    frame = Some(result?);
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) if attempt + 1 < max_writes => continue,
-                Err(error) => {
-                    return Err(anyhow::anyhow!(
-                        "persistent FFmpeg decode timeout: {error}"
-                    ));
-                }
-            }
-        }
-        self.primed = true;
-        let mut frame = match frame {
-            Some(first) => first,
-            None => self
-                .frames
-                .recv_timeout(DECODER_READ_TIMEOUT)
-                .map_err(|error| anyhow::anyhow!("persistent FFmpeg decode timeout: {error}"))??,
-        };
-        while let Ok(Ok(newer)) = self.frames.try_recv() {
-            frame = newer;
-        }
-        Ok(frame)
-    }
-}
-
-impl Drop for PersistentDecoderProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[derive(Default)]
-struct PersistentH264Decoder {
-    processes: BTreeMap<String, PersistentDecoderProcess>,
-    restarts: u64,
-}
-
-impl PersistentH264Decoder {
-    fn clear(&mut self) {
-        self.processes.clear();
-    }
-
-    fn retain_devices(&mut self, active: &std::collections::BTreeSet<&str>) {
-        self.processes.retain(|id, _| active.contains(id.as_str()));
-    }
-    fn decode(&mut self, device_id: &str, access_unit: &[u8], geom: FrameGeometry) -> Result<Vec<u8>> {
-        if self
-            .processes
-            .get(device_id)
-            .is_some_and(|p| p.geom != geom)
-        {
-            self.processes.remove(device_id);
-            self.restarts = self.restarts.saturating_add(1);
-        }
-        if !self.processes.contains_key(device_id) {
-            match PersistentDecoderProcess::spawn(geom) {
-                Ok(proc) => {
-                    self.processes.insert(device_id.to_owned(), proc);
-                }
-                Err(error) => {
-                    self.restarts = self.restarts.saturating_add(1);
-                    warn!(device_id, error = %format!("{error:#}"), "persistent FFmpeg spawn failed; using oneshot");
-                    return decode_h264_oneshot(access_unit, geom);
-                }
-            }
-        }
-        let result = self
-            .processes
-            .get_mut(device_id)
-            .unwrap()
-            .decode_one(access_unit);
-        match result {
-            Ok(frame) => Ok(frame),
-            Err(error) => {
-                warn!(device_id, error = %format!("{error:#}"), "persistent FFmpeg failed; falling back to oneshot");
-                self.processes.remove(device_id);
-                self.restarts = self.restarts.saturating_add(1);
-                decode_h264_oneshot(access_unit, geom)
-            }
-        }
-    }
-}
-
+// EOF flushes exactly this sampled access unit before inference or snapshotting.
 fn decode_h264_oneshot(access_unit: &[u8], geom: FrameGeometry) -> Result<Vec<u8>> {
     let mut child = crate::platform::ffmpeg_command()
         .args([
@@ -1001,6 +798,20 @@ fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternating_keyframes_decode_to_the_requested_image() {
+        for (color, dominant) in [("red", 2), ("blue", 0), ("red", 2)] {
+            let fixture = std::process::Command::new("ffmpeg").args([
+                "-loglevel", "error", "-f", "lavfi", "-i", &format!("color={color}:s=64x64"),
+                "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "h264", "pipe:1",
+            ]).output().unwrap();
+            assert!(fixture.status.success(), "{}", String::from_utf8_lossy(&fixture.stderr));
+            let frame = decode_h264_oneshot(&fixture.stdout, FrameGeometry::from_source(64, 64, INPUT as u32)).unwrap();
+            let i = (INPUT / 2 * INPUT + INPUT / 2) * 3;
+            assert!(frame[i + dominant] > 200 && frame[i + (2 - dominant)] < 40, "{color}");
+        }
+    }
 
     #[test]
     fn decodes_person_box_and_confidence() {
