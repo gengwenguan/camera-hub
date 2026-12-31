@@ -15,6 +15,7 @@ const VOICE_STUDIO_STYLE: &str = include_str!("../web/voice-studio.css");
 const PHONE_CONTROL: &str = include_str!("../web/phone-control.html");
 const PHONE_CONTROL_APP: &str = include_str!("../web/phone-control.js");
 const PHONE_CONTROL_STYLE: &str = include_str!("../web/phone-control.css");
+const PHONE_CONTROL_MANIFEST: &str = include_str!("../web/phone-control.webmanifest");
 const PHONE_STREAM: &str = include_str!("../web/phone-stream.js");
 const RELAY_MOQ: &str = include_str!("../web/generated/relay-moq.js");
 
@@ -28,6 +29,13 @@ pub async fn phone_control_app() -> Response {
 
 pub async fn phone_control_style() -> Response {
     static_response("text/css; charset=utf-8", PHONE_CONTROL_STYLE)
+}
+
+pub async fn phone_control_manifest() -> Response {
+    static_response(
+        "application/manifest+json; charset=utf-8",
+        PHONE_CONTROL_MANIFEST,
+    )
 }
 
 pub async fn phone_stream() -> Response {

@@ -64,14 +64,83 @@ function updateActions() {
         ? "当前手机仅支持点击，请升级手机 App 后使用滑动。"
         : "可点击或滑动；按住不动后松手，可在手机上执行长按。";
 }
+const FLOAT_POS_STORAGE_KEY = "phone-control-float-pos";
+const INTERCEPT_BACK_STORAGE_KEY = "phone-control-intercept-back";
+let interceptBack = true;
+try { interceptBack = localStorage.getItem(INTERCEPT_BACK_STORAGE_KEY) !== "false"; } catch (_) {}
+let backGuardActive = false;
+let releasingBackGuard = false;
+let floatMenuOpen = false;
+let floatCollapseTimer = 0;
+let floatPos = { side: "right", yRatio: 0.72 };
+try {
+    const saved = JSON.parse(localStorage.getItem(FLOAT_POS_STORAGE_KEY) || "null");
+    if (saved && (saved.side === "left" || saved.side === "right") && Number.isFinite(saved.yRatio)) {
+        floatPos = { side: saved.side, yRatio: Math.max(0.08, Math.min(0.92, saved.yRatio)) };
+    }
+} catch (_) {}
+
+function applyFloatPos() {
+    const nav = $("floatNav");
+    if (!nav) return;
+    const vh = visualViewport?.height ?? innerHeight;
+    const y = Math.max(16, Math.min(vh - 64, vh * floatPos.yRatio));
+    nav.dataset.side = floatPos.side;
+    nav.style.top = `${y}px`;
+    nav.style.bottom = "auto";
+    if (floatPos.side === "left") {
+        nav.style.left = "max(10px, var(--safe-left))";
+        nav.style.right = "auto";
+    } else {
+        nav.style.right = "max(10px, var(--safe-right))";
+        nav.style.left = "auto";
+    }
+}
+
+function setFloatMenuOpen(open) {
+    floatMenuOpen = open;
+    clearTimeout(floatCollapseTimer);
+    const nav = $("floatNav");
+    const menu = $("floatNavMenu");
+    const toggle = $("floatNavToggle");
+    if (!nav || !menu || !toggle) return;
+    nav.dataset.open = String(open);
+    menu.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open) {
+        floatCollapseTimer = setTimeout(() => setFloatMenuOpen(false), 4500);
+    }
+}
+
+function syncBackGuard() {
+    const want = interceptBack && focusMode;
+    if (want && !backGuardActive) {
+        try {
+            history.pushState({ remoteBackGuard: true }, "", location.href);
+            backGuardActive = true;
+        } catch (_) {}
+    } else if (!want && backGuardActive) {
+        backGuardActive = false;
+        if (history.state?.remoteBackGuard) {
+            releasingBackGuard = true;
+            history.back();
+        }
+    }
+}
+
 function setFocusMode(enabled, automatic = false) {
     cancelPointer();
     focusMode = enabled;
     orientationFocus = enabled && automatic;
     document.body.classList.toggle("focus-mode", enabled);
-    $("restoreControls").hidden = !enabled;
+    if ($("floatNav")) {
+        $("floatNav").hidden = !enabled;
+        setFloatMenuOpen(false);
+        if (enabled) applyFloatPos();
+    }
+    syncBackGuard();
     if (!enabled && document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-    if (!automatic) (enabled ? $("restoreControls") : $("focusMode")).focus();
+    if (!automatic) (enabled ? $("floatNavToggle") : $("focusMode"))?.focus();
 }
 function fitScreen() {
     const ratio = displayRatio ?? 9 / 20;
@@ -98,6 +167,7 @@ function updateViewport() {
     document.documentElement.style.setProperty("--viewport-height", `${visualViewport?.height ?? innerHeight}px`);
     document.documentElement.style.setProperty("--viewport-width", `${visualViewport?.width ?? innerWidth}px`);
     fitScreen();
+    applyFloatPos();
 }
 function selectTab(name, focus = true) {
     for (const tab of document.querySelectorAll("[data-panel-tab]")) {
@@ -779,6 +849,7 @@ for (const button of document.querySelectorAll("[data-global-action]")) {
 }
 
 canvas.addEventListener("pointerdown", e => {
+    if (floatMenuOpen) setFloatMenuOpen(false);
     if (!e.isPrimary) { cancelPointer(); return; }
     if (pointer) return;
     const s = session, picture = s?.picture;
@@ -947,8 +1018,8 @@ $("openPanel").addEventListener("click", () => openPanel("settings", $("openPane
 $("closePanel").addEventListener("click", () => panel.close());
 panel.addEventListener("close", () => {
     cancelPointer();
-    const target = focusMode ? $("restoreControls") : panelTrigger ?? $("openPanel");
-    target.focus();
+    const target = focusMode ? $("floatNavToggle") : panelTrigger ?? $("openPanel");
+    target?.focus();
     fitScreen();
 });
 panel.addEventListener("click", e => {
@@ -969,6 +1040,97 @@ for (const tab of tabs) {
 }
 $("focusMode").addEventListener("click", () => { setFocusMode(true); fitScreen(); });
 $("restoreControls").addEventListener("click", () => { setFocusMode(false); fitScreen(); });
+$("floatOpenPanel")?.addEventListener("click", () => {
+    setFloatMenuOpen(false);
+    openPanel("settings", $("floatNavToggle"));
+});
+$("floatNavMenu")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-global-action]")) {
+        clearTimeout(floatCollapseTimer);
+        floatCollapseTimer = setTimeout(() => setFloatMenuOpen(false), 4500);
+    }
+});
+(() => {
+    const nav = $("floatNav");
+    const ball = $("floatNavToggle");
+    if (!nav || !ball) return;
+    let drag = null;
+    ball.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 && e.pointerType === "mouse") return;
+        drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, rect: nav.getBoundingClientRect(), moved: false };
+        ball.setPointerCapture(e.pointerId);
+    });
+    ball.addEventListener("pointermove", (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const dx = e.clientX - drag.startX;
+        const dy = e.clientY - drag.startY;
+        if (!drag.moved && Math.hypot(dx, dy) < 8) return;
+        if (!drag.moved) {
+            drag.moved = true;
+            setFloatMenuOpen(false);
+            nav.classList.add("dragging");
+        }
+        const vw = visualViewport?.width ?? innerWidth;
+        const vh = visualViewport?.height ?? innerHeight;
+        const x = Math.max(4, Math.min(vw - 50, drag.rect.left + dx));
+        const y = Math.max(16, Math.min(vh - 64, drag.rect.top + dy));
+        nav.style.left = `${x}px`;
+        nav.style.right = "auto";
+        nav.style.top = `${y}px`;
+        nav.style.bottom = "auto";
+    });
+    const finish = (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const wasDrag = drag.moved;
+        drag = null;
+        nav.classList.remove("dragging");
+        if (!wasDrag) {
+            setFloatMenuOpen(!floatMenuOpen);
+            return;
+        }
+        const vw = visualViewport?.width ?? innerWidth;
+        const vh = visualViewport?.height ?? innerHeight;
+        const rect = nav.getBoundingClientRect();
+        floatPos = {
+            side: (rect.left + rect.width / 2) < vw / 2 ? "left" : "right",
+            yRatio: Math.max(0.08, Math.min(0.92, rect.top / Math.max(1, vh))),
+        };
+        try { localStorage.setItem(FLOAT_POS_STORAGE_KEY, JSON.stringify(floatPos)); } catch (_) {}
+        applyFloatPos();
+    };
+    ball.addEventListener("pointerup", finish);
+    ball.addEventListener("pointercancel", finish);
+})();
+if ($("interceptBack")) {
+    $("interceptBack").checked = interceptBack;
+    $("interceptBack").addEventListener("change", () => {
+        interceptBack = $("interceptBack").checked;
+        try { localStorage.setItem(INTERCEPT_BACK_STORAGE_KEY, String(interceptBack)); } catch (_) {}
+        syncBackGuard();
+    });
+}
+addEventListener("popstate", () => {
+    if (releasingBackGuard) {
+        releasingBackGuard = false;
+        return;
+    }
+    if (!backGuardActive) return;
+    if (interceptBack && focusMode) {
+        try { history.pushState({ remoteBackGuard: true }, "", location.href); } catch (_) {}
+        if (panel.open) {
+            panel.close();
+            return;
+        }
+        const s = session;
+        if (s?.capabilities?.globalActionsSupported && !s.actionBusy) {
+            void sendAction(s, "global", { action: "BACK" }, "返回");
+        } else {
+            feedback("已拦截返回，等待远程连接");
+        }
+    } else {
+        backGuardActive = false;
+    }
+});
 $("browserFullscreen").disabled = !document.fullscreenEnabled;
 $("fullscreenHint").textContent = document.fullscreenEnabled ? "" : "当前浏览器不支持全屏，可使用专注模式。";
 $("browserFullscreen").addEventListener("click", async () => {
@@ -994,7 +1156,8 @@ updateViewport();
 addEventListener("pagehide", () => disconnect("连接已断开。", true));
 // Opening another token link in this tab is a same-document navigation.
 // Reload to release the old session and authenticate the new link.
-addEventListener("hashchange", () => location.reload());
+const lastHash = location.hash;
+addEventListener("hashchange", () => { if (location.hash !== lastHash) location.reload(); });
 let bgDisconnectTimer = 0;
 document.addEventListener("visibilitychange", () => {
     if (document.hidden && session) {

@@ -5,10 +5,14 @@
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="referrer" content="no-referrer">
     <meta name="theme-color" content="#0b1118">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>手机远控 · Hub 中继</title>
+    <link rel="manifest" href="/phone-control.webmanifest">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261231">
-    <link rel="stylesheet" href="/phone-control.css?v=20261231-ui3">
-    <script type="module" src="/phone-control.js?v=20261231-ui3"></script>
+    <link rel="stylesheet" href="/phone-control.css?v=20261231-ui4">
+    <script type="module" src="/phone-control.js?v=20261231-ui4"></script>
 </head>
 <body>
 <header class="topbar">
@@ -66,7 +70,28 @@
         </button>
     </nav>
 </main>
-<button id="restoreControls" class="restore-controls" type="button" hidden>显示控制</button>
+<div id="floatNav" class="float-nav" data-side="right" data-open="false" hidden>
+    <button id="floatNavToggle" class="float-nav-ball" type="button" aria-expanded="false" aria-label="展开远程导航球" title="拖拽贴边，轻点展开返回/主屏/多任务">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="9" opacity=".35"/></svg>
+    </button>
+    <div id="floatNavMenu" class="float-nav-menu" role="toolbar" aria-label="全屏远程导航" hidden>
+        <button class="float-nav-btn" type="button" data-global-action="BACK" disabled aria-label="远程返回" title="远程返回">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg><span>返回</span>
+        </button>
+        <button class="float-nav-btn" type="button" data-global-action="HOME" disabled aria-label="远程主屏" title="远程主屏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/></svg><span>主屏</span>
+        </button>
+        <button class="float-nav-btn" type="button" data-global-action="RECENTS" disabled aria-label="远程多任务" title="远程多任务">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>多任务</span>
+        </button>
+        <button id="floatOpenPanel" class="float-nav-btn" type="button" aria-label="打开控制面板" title="设置与状态">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h14"/></svg><span>更多</span>
+        </button>
+        <button id="restoreControls" class="float-nav-btn float-nav-exit" type="button" aria-label="退出专注模式" title="显示工具栏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg><span>退出</span>
+        </button>
+    </div>
+</div>
 <dialog id="controlPanel" class="control-panel" aria-labelledby="panelTitle">
     <header class="panel-header"><h2 id="panelTitle">手机远控</h2><button id="closePanel" class="close-button" type="button" aria-label="关闭面板">×</button></header>
     <div class="panel-tabs" role="tablist" aria-label="控制面板">
@@ -84,6 +109,8 @@
             <p class="hint" id="credentialHint">填写控制端令牌，或直接粘贴手机提供的完整控制链接自动识别。</p>
             <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
             <label class="setting-row" for="showMetricsHud"><span>显示性能浮层</span><input id="showMetricsHud" type="checkbox" checked></label>
+            <label class="setting-row" for="interceptBack"><span>侧滑返回映射远程</span><input id="interceptBack" type="checkbox" checked></label>
+            <p class="hint">在专注模式或「添加到主屏幕」独立全屏下，本机侧滑返回会转为被控手机返回键；浏览器原生全屏的首次侧滑会先退出全屏。</p>
             <details class="advanced-transport">
                 <summary>高级传输选项</summary>
                 <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="auto">自动（优先 MoQ Datagram）</option><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
@@ -121,7 +148,7 @@
             <p id="aiAccessStatus" class="hint" role="status">接入信息包含本房间控制令牌，只交给获授权的 AI 或使用者。</p>
             <p>点击远程画面即可点按手机。视频持续更新；截图可手动刷新，点击操作完成后也会刷新。</p>
             <p>支持单指点击、长按、滑动及底部的返回、主屏、最近任务。视频模式下，控制通道就绪时可边按边操作；否则在松手后执行滑动或长按。</p>
-            <p>「专注」隐藏工具栏，让画面等比放大；「显示控制」恢复工具栏。手机横屏观看会自动进入专注模式。</p>
+            <p>「专注」隐藏工具栏并出现可拖拽贴边的半透明导航球（返回 / 主屏 / 多任务 / 更多 / 退出）。建议通过浏览器「添加到主屏幕」以独立全屏打开，侧滑返回将直接映射到被控手机，且底部上滑回桌面不会误触到被控端。</p>
             <p>视频需要支持 WebCodecs 的 HTTPS 浏览器，不支持时使用截图。声音需 Android 10+ 被控手机允许采集应用播放声音。</p>
             <p>离开页面或进入后台会释放连接。回来后在「更多 → 设置」中重新连接。完整控制链接含访问凭据，请仅分享给使用者。</p>
         </section>

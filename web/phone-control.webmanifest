@@ -1,0 +1,17 @@
+{
+  "name": "手机远控 · Hub 中继",
+  "short_name": "手机远控",
+  "start_url": "/phone-control",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b1118",
+  "theme_color": "#0b1118",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

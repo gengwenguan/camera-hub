@@ -314,6 +314,7 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         .route("/phone-control", get(web::phone_control))
         .route("/phone-control.js", get(web::phone_control_app))
         .route("/phone-control.css", get(web::phone_control_style))
+        .route("/phone-control.webmanifest", get(web::phone_control_manifest))
         .route("/phone-stream.js", get(web::phone_stream))
         .route("/generated/relay-moq.js", get(web::relay_moq))
         .route("/app.js", get(web::app))
