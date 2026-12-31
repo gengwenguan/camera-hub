@@ -36,14 +36,29 @@ if (!supportedVideo) {
     $("mode").options[0].disabled = true;
 }
 
+let lastStatusKey = "";
 function setStatus(text, problem = false) {
+    const key = [
+        text,
+        problem,
+        Boolean(session),
+        Boolean(session?.picture),
+        session?.picture?.controllable === false,
+        $("mode").value,
+    ].join("|");
+    if (lastStatusKey === key) return;
+    lastStatusKey = key;
     if ($("status").textContent !== text) $("status").textContent = text;
-    $("empty").textContent = text;
-    $("notice").textContent = problem && session?.picture ? text : "";
-    $("connection").dataset.ready = String(Boolean(session?.picture));
-    $("connectionText").textContent = !session ? "未连接" : session.picture?.controllable === false ? "观看中" :
+    if ($("empty").textContent !== text) $("empty").textContent = text;
+    const noticeText = problem && session?.picture ? text : "";
+    if ($("notice").textContent !== noticeText) $("notice").textContent = noticeText;
+    const ready = String(Boolean(session?.picture));
+    if ($("connection").dataset.ready !== ready) $("connection").dataset.ready = ready;
+    const connectionText = !session ? "未连接" : session.picture?.controllable === false ? "观看中" :
         session.picture ? "可控制" : problem ? "等待画面" : "连接中";
-    $("modeSummary").textContent = `中继 · ${$("mode").value === "video" ? "视频" : "截图"}`;
+    if ($("connectionText").textContent !== connectionText) $("connectionText").textContent = connectionText;
+    const modeSummary = `中继 · ${$("mode").value === "video" ? "视频" : "截图"}`;
+    if ($("modeSummary").textContent !== modeSummary) $("modeSummary").textContent = modeSummary;
 }
 function feedback(text, error = false) {
     clearTimeout(feedbackTimer);
@@ -490,6 +505,7 @@ function invalidatePicture(s, keepDrag = false) {
 }
 function clearPicture(s) {
     invalidatePicture(s);
+    lastStatusKey = "";
     s.video?.latency?.clearFrames();
     $("liveLatency").textContent = "—";
     canvas.hidden = true;
@@ -511,17 +527,26 @@ function showPicture(s, image, meta, videoLatency) {
     videoLatency?.draw(now, image.timestamp);
     s.draws.push(s.lastFrame);
     s.draws = s.draws.filter(at => s.lastFrame - at <= 3000);
-    canvas.hidden = false;
-    if ($("emptyBox")) $("emptyBox").hidden = true;
-    $("empty").hidden = true;
-    $("liveMetrics").hidden = false;
-    $("resolutionStatus").textContent = `${width} × ${height}`;
+    if (canvas.hidden) canvas.hidden = false;
+    if ($("emptyBox") && !$("emptyBox").hidden) $("emptyBox").hidden = true;
+    if (!$("empty").hidden) $("empty").hidden = true;
+    if ($("liveMetrics").hidden) $("liveMetrics").hidden = false;
+    const resolutionText = `${width} × ${height}`;
+    if (resized || $("resolutionStatus").textContent !== resolutionText) {
+        $("resolutionStatus").textContent = resolutionText;
+    }
     displayRatio = width / height;
     if (resized) fitScreen();
 }
 function stopVideo(s) {
     s.video?.abort.abort();
     s.video?.clockProbe?.abort();
+    if (s.video?.animation) {
+        cancelAnimationFrame(s.video.animation);
+        s.video.animation = 0;
+    }
+    s.video?.latest?.frame.close();
+    if (s.video) s.video.latest = null;
     if (s.video?.decoder?.state !== "closed") s.video?.decoder?.close();
     if (s.video) s.video.metadata.clear();
     s.video = null;
@@ -605,10 +630,33 @@ async function snapshot(s) {
 }
 async function video(s) {
     const v = { abort: new AbortController(), decoder: null, metadata: new Map(), generation: null,
-        primary: true, waitingCatalog: false,
+        primary: true, waitingCatalog: false, latest: null, animation: 0,
         latency: s.capabilities.videoClockSupported ? new VideoLatency() : null, nextClockAt: 0, clockProbe: null };
     s.video = v;
     const active = () => current(s) && s.video === v;
+    const clearPendingFrame = () => {
+        if (v.animation) {
+            cancelAnimationFrame(v.animation);
+            v.animation = 0;
+        }
+        v.latest?.frame.close();
+        v.latest = null;
+    };
+    const drawPending = () => {
+        v.animation = 0;
+        const pending = v.latest;
+        v.latest = null;
+        if (!pending) return;
+        try {
+            if (!active() || document.hidden) return;
+            showPicture(s, pending.frame, pending.meta, pending.latency);
+            v.pictureReady?.();
+            setStatus(pending.primary ? "视频已连接 · 通过 Hub 中继 · 点击画面可操作" :
+                "视频已连接 · 此来源仅供观看");
+        } finally {
+            pending.frame.close();
+        }
+    };
     const fail = (error) => {
         if (!active()) return;
         stopVideo(s);
@@ -616,6 +664,7 @@ async function video(s) {
         setStatus(`视频已停止：${error.message}。可切换截图或重新连接。`, true);
     };
     const resetDecoder = () => {
+        clearPendingFrame();
         if (v.decoder?.state !== "closed") v.decoder?.close();
         v.decoder = null;
         v.metadata.clear();
@@ -649,16 +698,20 @@ async function video(s) {
                         else fail(error);
                     },
                     output(frame) {
-                        try {
-                            const m = v.metadata.get(frame.timestamp);
-                            v.metadata.delete(frame.timestamp);
-                            if (active() && v.decoder === decoder && m && performance.now() - m.receivedAt < 1000) {
-                                showPicture(s, frame, {...m, controllable:v.primary}, v.primary ? v.latency : null);
-                                v.pictureReady?.();
-                                setStatus(v.primary ? "视频已连接 · 通过 Hub 中继 · 点击画面可操作" :
-                                    "视频已连接 · 此来源仅供观看");
-                            }
-                        } finally { frame.close(); }
+                        const m = v.metadata.get(frame.timestamp);
+                        v.metadata.delete(frame.timestamp);
+                        if (!active() || v.decoder !== decoder || !m || performance.now() - m.receivedAt >= 1000) {
+                            frame.close();
+                            return;
+                        }
+                        v.latest?.frame.close();
+                        v.latest = {
+                            frame,
+                            meta: { ...m, controllable: v.primary },
+                            latency: v.primary ? v.latency : null,
+                            primary: v.primary,
+                        };
+                        if (!v.animation) v.animation = requestAnimationFrame(drawPending);
                     },
                 });
                 v.decoder = decoder;
