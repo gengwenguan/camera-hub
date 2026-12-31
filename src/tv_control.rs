@@ -61,7 +61,7 @@ impl Default for TvConfig {
 }
 
 impl TvConfig {
-    fn validate(&mut self) -> Result<()> {
+    pub(super) fn validate(&mut self) -> Result<()> {
         self.host = self.host.trim().trim_matches(['[', ']']).to_owned();
         ensure!(
             self.host.is_empty()

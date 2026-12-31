@@ -383,7 +383,7 @@ impl std::error::Error for AirconError {}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-struct AirconDocument {
+pub(super) struct AirconDocument {
     version: u32,
     revision: u64,
     integration_token: String,
@@ -412,7 +412,7 @@ impl Default for AirconDocument {
 }
 
 impl AirconDocument {
-    fn normalize(mut self) -> Result<Self> {
+    pub(super) fn normalize(mut self) -> Result<Self> {
         self.version = AIRCON_CONFIG_VERSION;
         if self.integration_token.is_empty() {
             self.integration_token = generate_token()?;

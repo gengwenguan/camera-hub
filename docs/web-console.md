@@ -44,8 +44,8 @@ DDNS 分为「同步状态」「DNS 配置」「设备证书」。修改中的�
 
 ## 运维增强接口
 
-- `GET /api/v1/backup/export?include_secrets=false|true`：导出受管配置文件备份（默认脱敏，不包含 `auth-session.json` 和 TLS 私钥）。
-- `POST /api/v1/backup/import`：导入并原子恢复完整备份文件（拒绝未知文件名与 `<redacted>` 占位符）。
+- `GET /api/v1/backup/export?include_secrets=false|true`：默认脱敏，遮盖凭据、房间令牌摘要以及语音指令的 URL 和请求体。`auth-session.json` 与 TLS 私钥不参与导出。
+- `POST /api/v1/backup/import`：先按各服务的配置格式校验并暂存全部文件，再逐个替换。写入失败时回滚；恢复过程中进程退出时，下次启动会在加载配置前回滚。仅导入列出的文件，导入成功后重启生效。未知文件名或含 `<redacted>` 占位符的备份会被拒绝。
 - `GET /api/v1/events?limit=100` / `DELETE /api/v1/events`：查询或清空最近 200 条全屋异常事件时间线。
 - `GET /api/v1/system/status` 新增 `battery`（电量、温度与充放电状态），AI 在主机电池温度 >=42℃/46℃ 时自动降频推理。
 

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -26,7 +26,7 @@ const MESSAGE_MAX_CHARS: usize = 12_000;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-struct QqConfig {
+pub(super) struct QqConfig {
     version: u32,
     revision: u64,
     enabled: bool,
@@ -186,7 +186,7 @@ impl Default for QqStatus {
 }
 
 impl QqConfig {
-    fn normalize(mut self) -> Result<Self> {
+    pub(super) fn normalize(mut self) -> Result<Self> {
         self.version = QQ_CONFIG_VERSION;
         self.app_id = self.app_id.trim().to_owned();
         self.app_secret = self.app_secret.trim().to_owned();
@@ -378,15 +378,7 @@ impl QqConfigStore {
     }
 
     fn save(&self, config: &QqConfig) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, serde_json::to_vec_pretty(config)?)?;
-        secure_file(&temporary)?;
-        fs::rename(&temporary, &self.path)?;
-        secure_file(&self.path)?;
-        Ok(())
+        crate::atomic_file::write_json(&self.path, config)
     }
 }
 
@@ -1163,15 +1155,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         difference |= usize::from(lhs ^ rhs);
     }
     difference == 0
-}
-
-fn secure_file(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 fn epoch_seconds() -> u64 {

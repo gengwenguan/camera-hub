@@ -1,7 +1,7 @@
 mod ai;
 mod aircon;
 mod asset_manager;
-mod atomic_file;
+use camera_hub::atomic_file;
 mod auth;
 mod backup;
 mod benchmark;
@@ -240,6 +240,7 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         .init();
 
     let mut config = Config::parse_from(arguments).normalize();
+    backup::recover_interrupted_restore(&config)?;
     let web_auth = Arc::new(
         auth::WebAuth::load(
             config.web_username.clone(),

@@ -59,7 +59,7 @@ impl ComponentId {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-struct ComponentSettings {
+pub(super) struct ComponentSettings {
     version: u32,
     tts_autostart: bool,
     voice_autostart: bool,

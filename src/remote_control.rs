@@ -114,7 +114,7 @@ struct Registry {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Room {
+pub(super) struct Room {
     device_id: String,
     device_hash: TokenHash,
     controller_hash: TokenHash,
@@ -255,13 +255,8 @@ impl Room {
     }
 }
 
-impl RemoteControlService {
-    fn load(path: PathBuf) -> Result<Self> {
-        let rooms: BTreeMap<String, Room> = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("parse remote control rooms")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error).context("read remote control rooms"),
-        };
+pub(super) fn parse_rooms(bytes: &[u8]) -> Result<BTreeMap<String, Room>> {
+        let rooms: BTreeMap<String, Room> = serde_json::from_slice(bytes).context("parse remote control rooms")?;
         ensure!(
             rooms.len() <= MAX_ROOMS
                 && rooms
@@ -269,6 +264,16 @@ impl RemoteControlService {
                     .all(|(id, room)| valid_id(id) && valid_id(&room.device_id)),
             "invalid remote control room registry"
         );
+        Ok(rooms)
+}
+
+impl RemoteControlService {
+    fn load(path: PathBuf) -> Result<Self> {
+        let rooms = match std::fs::read(&path) {
+            Ok(bytes) => parse_rooms(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error).context("read remote control rooms"),
+        };
         Ok(Self {
             path,
             device_port: 0,

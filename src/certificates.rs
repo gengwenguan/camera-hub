@@ -58,7 +58,7 @@ impl Default for CertificateConfig {
 }
 
 impl CertificateConfig {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         for domain in std::iter::once(self.local_domain.as_str())
             .chain(self.edge.iter().map(|edge| edge.domain.as_str()))
             .filter(|domain| !domain.is_empty())

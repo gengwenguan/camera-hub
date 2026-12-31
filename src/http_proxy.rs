@@ -87,7 +87,7 @@ impl std::error::Error for HttpProxyError {}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-struct HttpProxyDocument {
+pub(super) struct HttpProxyDocument {
     version: u32,
     revision: u64,
     enabled: bool,
@@ -106,7 +106,7 @@ impl Default for HttpProxyDocument {
 }
 
 impl HttpProxyDocument {
-    fn normalize(mut self) -> Result<Self> {
+    pub(super) fn normalize(mut self) -> Result<Self> {
         self.version = CONFIG_VERSION;
         if self.token.is_empty() {
             self.token = generate_token()?;
