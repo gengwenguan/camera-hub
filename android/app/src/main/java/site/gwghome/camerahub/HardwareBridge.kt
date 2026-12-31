@@ -2,8 +2,11 @@ package site.gwghome.camerahub
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.ConsumerIrManager
+import android.os.BatteryManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -116,6 +119,27 @@ class HardwareBridge(
                                     "ir_status" -> { infrared(); reply.send() }
                                     "network" -> {
                                         val value = JSONObject().put("ok", true).put("if_inet6", ipv6Interfaces())
+                                        reply.send(value)
+                                    }
+                                    "device_health" -> {
+                                        val battery = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                                        val value = JSONObject().put("ok", true)
+                                        if (battery != null) {
+                                            val level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                                            val scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                                            if (level >= 0 && scale > 0) {
+                                                value.put("battery_percent", (level * 100) / scale)
+                                            }
+                                            val tempTenths = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                                            if (tempTenths != Int.MIN_VALUE) {
+                                                value.put("temperature_c", tempTenths / 10.0)
+                                            }
+                                            val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                                            val plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                                            value.put("charging", status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                                                status == BatteryManager.BATTERY_STATUS_FULL)
+                                            value.put("plugged", plugged != 0)
+                                        }
                                         reply.send(value)
                                     }
                                     "ir" -> {

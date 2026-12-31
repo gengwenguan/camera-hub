@@ -46,7 +46,7 @@ pub async fn start(
     bind: SocketAddr,
     certificates: Arc<CertificateService>,
     web_auth: Arc<WebAuth>,
-) -> Result<(Router, JoinHandle<()>)> {
+) -> Result<(Router, JoinHandle<()>, crate::ops_alerts::PhoneHealthProbe)> {
     ensure!(
         !config.moq_enabled || bind.port() == 0 || bind.port() != config.moq_bind.port(),
         "use separate UDP ports for remote control and camera MoQ"
@@ -58,11 +58,39 @@ pub async fn start(
         .context("missing device socket address")?
         .port();
     let service = Arc::new(service);
+    let health_service = service.clone();
+    let health_probe: crate::ops_alerts::PhoneHealthProbe = Arc::new(move || {
+        health_service
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rooms
+            .iter()
+            .map(|(room, entry)| {
+                if let Some(link) = &entry.link {
+                    crate::ops_alerts::PhoneRoomHealth {
+                        room: room.clone(),
+                        online: true,
+                        has_video: link.media.has(media::Kind::Video),
+                        has_actions: link.actions.tap || link.actions.swipe || link.actions.global,
+                    }
+                } else {
+                    crate::ops_alerts::PhoneRoomHealth {
+                        room: room.clone(),
+                        online: false,
+                        has_video: false,
+                        has_actions: false,
+                    }
+                }
+            })
+            .collect()
+    });
     tracing::info!(bind = ?listener.local_addr(), "remote control MoQT draft 22 started");
     let task = tokio::spawn(moq::serve(listener, service.clone()));
     Ok((
         service.router(web_auth, config.remote_control_admin_networks.clone()),
         task,
+        health_probe,
     ))
 }
 

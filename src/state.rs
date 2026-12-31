@@ -6,6 +6,7 @@ use crate::certificates::CertificateService;
 use crate::component_manager::ComponentManager;
 use crate::config::Config;
 use crate::ddns_control::DdnsControl;
+use crate::events::EventTimeline;
 use crate::flv_live::FlvLive;
 use crate::frames::FrameHub;
 use crate::http_proxy::HttpProxyService;
@@ -81,6 +82,7 @@ pub struct AppState {
     pub voice_studio: Arc<VoiceStudio>,
     pub webrtc: Arc<WebRtcRelay>,
     pub system: Arc<SystemMonitor>,
+    pub events: Arc<EventTimeline>,
     devices: RwLock<BTreeMap<String, DeviceEntry>>,
     links: RwLock<BTreeMap<String, u64>>,
     next_link: AtomicU64,
@@ -103,6 +105,8 @@ pub struct AppServices {
     pub voice: Arc<VoiceService>,
     pub voice_studio: Arc<VoiceStudio>,
     pub frames: Arc<FrameHub>,
+    pub system: Arc<SystemMonitor>,
+    pub events: Arc<EventTimeline>,
 }
 
 impl AppState {
@@ -123,8 +127,9 @@ impl AppState {
             voice,
             voice_studio,
             frames,
+            system,
+            events,
         } = services;
-        let system = Arc::new(SystemMonitor::new(config.data_dir.clone()));
         let benchmark = Arc::new(BenchmarkRegistry::default());
         let live = Arc::new(LiveStreams::default());
         let moq = MoqLive::start(&config, frames.clone());
@@ -152,6 +157,7 @@ impl AppState {
             voice,
             voice_studio,
             system,
+            events,
             devices: RwLock::new(BTreeMap::new()),
             links: RwLock::new(BTreeMap::new()),
             next_link: AtomicU64::new(1),

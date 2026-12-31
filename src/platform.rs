@@ -56,6 +56,11 @@ pub mod android {
         camera_hub::android_bridge::exchange(message).map(|(_, reader)| reader)
     }
 
+    pub fn device_health() -> Result<Value> {
+        camera_hub::android_bridge::exchange(json!({"op": "device_health"}))
+            .map(|(value, _)| value)
+    }
+
     pub fn run_capture(arguments: &[OsString]) -> Result<()> {
         let rate = arguments
             .get(2)

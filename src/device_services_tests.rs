@@ -262,6 +262,19 @@ fn device_shared_dns_survives_delete_and_manual_records_are_preserved() {
 }
 
 #[test]
+fn canonical_der_version_hash_matches_cross_repo_golden_vector() {
+    use sha2::{Digest, Sha256};
+    let der: &[u8] = &[0x30, 0x03, 0x01, 0x02, 0x03];
+    let mut digest = Sha256::new();
+    digest.update((der.len() as u32).to_be_bytes());
+    digest.update(der);
+    assert_eq!(
+        format!("sha256:{}", hex::encode(digest.finalize())),
+        "sha256:d4fc3efc1a09cba694b25f01205c34e9d4c3565e7737056170c8fefb472f168f"
+    );
+}
+
+#[test]
 fn device_conflict_and_disable_cannot_overwrite_existing_service() {
     let fixture = Fixture::new(false);
     let key = KeyPair::generate().unwrap();

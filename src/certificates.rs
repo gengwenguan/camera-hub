@@ -116,6 +116,14 @@ struct CertificateStatus {
     error_kind: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CertAlertCandidate {
+    pub domain: String,
+    pub not_after_epoch: u64,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Status {
@@ -258,6 +266,21 @@ impl CertificateService {
             "config": self.config.lock().unwrap().clone(),
             "status": self.status.lock().unwrap().clone(),
         })
+    }
+
+    pub fn alert_candidates(&self) -> Vec<CertAlertCandidate> {
+        self.status
+            .lock()
+            .unwrap()
+            .certificates
+            .iter()
+            .map(|cert| CertAlertCandidate {
+                domain: cert.domain.clone(),
+                not_after_epoch: cert.not_after_epoch,
+                consecutive_failures: cert.consecutive_failures,
+                last_error: cert.last_error.clone(),
+            })
+            .collect()
     }
 
     pub fn update(&self, config: CertificateConfig) -> Result<()> {

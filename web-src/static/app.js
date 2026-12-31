@@ -22,6 +22,16 @@
         hostProcess: $("hostProcess"),
         hostDisk: $("hostDisk"),
         hostDiskDetail: $("hostDiskDetail"),
+        hostBattery: $("hostBattery"),
+        hostBatteryDetail: $("hostBatteryDetail"),
+        backupStatus: $("backupStatus"),
+        exportSanitizedBackup: $("exportSanitizedBackup"),
+        exportFullBackup: $("exportFullBackup"),
+        importBackupFile: $("importBackupFile"),
+        importBackupButton: $("importBackupButton"),
+        refreshEventsButton: $("refreshEventsButton"),
+        clearEventsButton: $("clearEventsButton"),
+        hubEventList: $("hubEventList"),
         devices: $("deviceGrid"),
         settingsForm: $("settingsForm"),
         settingsStatus: $("settingsStatus"),
@@ -537,7 +547,7 @@
                 state.photoSelection.clear();
             }
             renderMetrics(health);
-            renderHost(system);
+            renderHost(system, ai);
             renderDevices();
             renderDeviceSelect();
             renderSettings(settings, ai);
@@ -566,7 +576,7 @@
         ui.uptime.textContent = formatDuration(Number(health.uptime_seconds || 0));
     }
 
-    function renderHost(system) {
+    function renderHost(system, ai) {
         const hostLabel = system.hostname && system.hostname !== "localhost"
             ? system.hostname : "camera-hub";
         ui.hostIdentity.textContent =
@@ -603,6 +613,59 @@
         } else {
             ui.hostDisk.textContent = "--";
             ui.hostDiskDetail.textContent = "不可用";
+        }
+        if (ui.hostBattery && ui.hostBatteryDetail) {
+            const b = system.battery;
+            if (b && b.valid) {
+                const temp = b.temperature_c != null ? `${Number(b.temperature_c).toFixed(1)}℃` : "--";
+                const pct = b.percent != null ? `${b.percent}%` : "--";
+                const throttle = ai && ai.thermal_throttled ? " · AI 温控降频中" : "";
+                ui.hostBattery.textContent = `${pct} · ${temp}`;
+                ui.hostBatteryDetail.textContent = `${b.charging ? "充电中" : b.plugged ? "已接电源" : "电池供电"}${throttle}`;
+            } else {
+                ui.hostBattery.textContent = "--";
+                ui.hostBatteryDetail.textContent = "不可用";
+            }
+        }
+    }
+
+    async function loadHubEvents() {
+        if (!ui.hubEventList) return;
+        try {
+            const data = await api("/api/v1/events?limit=100");
+            const items = Array.isArray(data.events) ? data.events : [];
+            if (!items.length) {
+                ui.hubEventList.innerHTML = '<div class="empty">暂无异常事件</div>';
+                return;
+            }
+            ui.hubEventList.innerHTML = items.map((item) => {
+                const qqTag = item.alerted_qq ? " · 已推送 QQ" : "";
+                const sev = item.severity === "error" ? "异常" : item.severity === "warn" ? "告警" : "提示";
+                return `<div class="service-row"><strong>[${esc(sev)}] ${esc(item.source)}</strong><span>${esc(item.message)}</span><small>${esc(item.time)}${esc(qqTag)}</small></div>`;
+            }).join("");
+        } catch (error) {
+            ui.hubEventList.innerHTML = `<div class="empty">事件加载失败：${esc(error.message || error)}</div>`;
+        }
+    }
+
+    async function downloadConfigBackup(includeSecrets) {
+        try {
+            const url = `/api/v1/backup/export?include_secrets=${includeSecrets ? "true" : "false"}`;
+            const response = await fetch(url, { credentials: "same-origin" });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const blob = await response.blob();
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = includeSecrets ? "camera-hub-backup-full.json" : "camera-hub-backup-sanitized.json";
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            if (ui.backupStatus) ui.backupStatus.textContent = includeSecrets ? "已导出完整备份（请妥善保管）" : "已导出脱敏备份";
+            showToast("配置备份已导出");
+        } catch (error) {
+            if (ui.backupStatus) ui.backupStatus.textContent = `导出失败：${error.message || error}`;
+            handleError(error);
         }
     }
 
@@ -5088,8 +5151,47 @@
         if (target === "tv") loadTv(true);
         if (target === "evaluation") window.CameraHubEvaluation?.refreshDevices();
         if (target === "overview" || target === "resources") loadWorkbench();
+        if (target === "resources") loadHubEvents();
         window.scrollTo({ top: 0, behavior: "auto" });
     }
+
+    ui.exportSanitizedBackup?.addEventListener("click", () => downloadConfigBackup(false));
+    ui.exportFullBackup?.addEventListener("click", () => downloadConfigBackup(true));
+    ui.importBackupFile?.addEventListener("change", () => {
+        const hasFile = Boolean(ui.importBackupFile.files && ui.importBackupFile.files.length);
+        if (ui.importBackupButton) ui.importBackupButton.disabled = !hasFile;
+        if (hasFile && ui.backupStatus) {
+            ui.backupStatus.textContent = `待导入：${ui.importBackupFile.files[0].name}`;
+        }
+    });
+    ui.importBackupButton?.addEventListener("click", async () => {
+        const file = ui.importBackupFile?.files?.[0];
+        if (!file) return;
+        try {
+            const text = await file.text();
+            const report = await api("/api/v1/backup/import", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: text,
+            });
+            const count = Array.isArray(report.restored_files) ? report.restored_files.length : 0;
+            if (ui.backupStatus) ui.backupStatus.textContent = `已恢复 ${count} 个配置文件，请重启 Hub 生效`;
+            showToast(`已恢复 ${count} 个配置，请重启生效`);
+        } catch (error) {
+            if (ui.backupStatus) ui.backupStatus.textContent = `导入失败：${error.message || error}`;
+            handleError(error);
+        }
+    });
+    ui.refreshEventsButton?.addEventListener("click", () => loadHubEvents());
+    ui.clearEventsButton?.addEventListener("click", async () => {
+        try {
+            await api("/api/v1/events", { method: "DELETE" });
+            await loadHubEvents();
+            showToast("事件记录已清空");
+        } catch (error) {
+            handleError(error);
+        }
+    });
 
     document.querySelectorAll("[data-view-target]").forEach((button) => {
         button.addEventListener("click", () => activateView(button.dataset.viewTarget));

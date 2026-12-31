@@ -42,6 +42,13 @@ DDNS 分为「同步状态」「DNS 配置」「设备证书」。修改中的�
   暂时无法读取的数据明确显示不可用，不计为零或离线。
 - 红外成功仍表示信号已发送，空调实体动作需要现场确认。
 
+## 运维增强接口
+
+- `GET /api/v1/backup/export?include_secrets=false|true`：导出受管配置文件备份（默认脱敏，不包含 `auth-session.json` 和 TLS 私钥）。
+- `POST /api/v1/backup/import`：导入并原子恢复完整备份文件（拒绝未知文件名与 `<redacted>` 占位符）。
+- `GET /api/v1/events?limit=100` / `DELETE /api/v1/events`：查询或清空最近 200 条全屋异常事件时间线。
+- `GET /api/v1/system/status` 新增 `battery`（电量、温度与充放电状态），AI 在主机电池温度 >=42℃/46℃ 时自动降频推理。
+
 ## 链接兼容
 
 `/#phone`、`/#tv`、`/#proxy` 等原链接继续使用。`/#voice/aircon` 转到独立的 `/#aircon`；

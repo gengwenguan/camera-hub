@@ -5,6 +5,9 @@ use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const BATTERY_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
 struct CpuTimes {
@@ -15,6 +18,16 @@ struct CpuTimes {
 pub struct SystemMonitor {
     disk_path: PathBuf,
     previous_cpu: Mutex<Option<CpuTimes>>,
+    battery_cache: Mutex<Option<(Instant, BatteryStatus)>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BatteryStatus {
+    pub valid: bool,
+    pub percent: Option<u8>,
+    pub temperature_c: Option<f32>,
+    pub charging: bool,
+    pub plugged: bool,
 }
 
 #[derive(Serialize)]
@@ -27,6 +40,7 @@ pub struct SystemStatus {
     pub mem: MemoryStatus,
     pub process: ProcessStatus,
     pub disk: DiskStatus,
+    pub battery: BatteryStatus,
     pub uptime: DurationStatus,
     pub process_uptime: DurationStatus,
 }
@@ -78,7 +92,32 @@ impl SystemMonitor {
         Self {
             disk_path,
             previous_cpu: Mutex::new(None),
+            battery_cache: Mutex::new(None),
         }
+    }
+
+    pub fn battery(&self) -> BatteryStatus {
+        {
+            let cache = self
+                .battery_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some((at, status)) = cache.as_ref()
+                && at.elapsed() < BATTERY_CACHE_TTL
+            {
+                return status.clone();
+            }
+        }
+        let fresh = read_battery();
+        *self
+            .battery_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
+    pub fn disk(&self) -> DiskStatus {
+        read_disk(&self.disk_path)
     }
 
     pub fn sample(&self, process_uptime_seconds: u64) -> SystemStatus {
@@ -114,7 +153,8 @@ impl SystemMonitor {
             load,
             mem,
             process,
-            disk: read_disk(&self.disk_path),
+            disk: self.disk(),
+            battery: self.battery(),
             uptime,
             process_uptime: DurationStatus {
                 valid: true,
@@ -122,6 +162,77 @@ impl SystemMonitor {
             },
         }
     }
+}
+
+fn read_battery() -> BatteryStatus {
+    #[cfg(feature = "android-app")]
+    {
+        if let Ok(value) = crate::platform::android::device_health() {
+            let percent = value
+                .get("battery_percent")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v.min(100)).ok());
+            let temperature_c = value
+                .get("temperature_c")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            let charging = value
+                .get("charging")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let plugged = value
+                .get("plugged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if percent.is_some() || temperature_c.is_some() {
+                return BatteryStatus {
+                    valid: true,
+                    percent,
+                    temperature_c,
+                    charging,
+                    plugged,
+                };
+            }
+        }
+    }
+    read_linux_battery()
+}
+
+fn read_linux_battery() -> BatteryStatus {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return BatteryStatus::default();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("BAT") {
+            continue;
+        }
+        let dir = entry.path();
+        let percent = fs::read_to_string(dir.join("capacity"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u8>().ok())
+            .map(|value| value.min(100));
+        let temperature_c = fs::read_to_string(dir.join("temp"))
+            .ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .map(|tenths| tenths / 10.0);
+        let status = fs::read_to_string(dir.join("status"))
+            .map(|text| text.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let charging = matches!(status.as_str(), "charging" | "full");
+        let plugged = charging || status == "not charging";
+        if percent.is_some() || temperature_c.is_some() {
+            return BatteryStatus {
+                valid: true,
+                percent,
+                temperature_c,
+                charging,
+                plugged,
+            };
+        }
+    }
+    BatteryStatus::default()
 }
 
 fn read_cpu_times() -> Option<CpuTimes> {

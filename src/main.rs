@@ -3,6 +3,7 @@ mod aircon;
 mod asset_manager;
 mod atomic_file;
 mod auth;
+mod backup;
 mod benchmark;
 mod certificate_edge;
 mod certificates;
@@ -10,8 +11,10 @@ mod component_manager;
 mod config;
 mod ddns_control;
 mod device_services;
+mod events;
 mod flv_live;
 mod frames;
+mod h264_sps;
 mod http_proxy;
 mod inference_lock;
 mod ir;
@@ -20,6 +23,7 @@ mod live;
 mod media;
 mod moq_live;
 mod mux;
+mod ops_alerts;
 mod platform;
 mod qq;
 mod record_file;
@@ -99,6 +103,81 @@ struct ComponentAutostartUpdate {
     enabled: bool,
 }
 
+#[derive(Default, Deserialize)]
+struct EventsQuery {
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+fn default_events_limit() -> usize {
+    100
+}
+
+async fn list_events(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<EventsQuery>,
+) -> Json<Value> {
+    Json(json!({ "events": state.events.recent(query.limit) }))
+}
+
+async fn clear_events(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    state
+        .events
+        .clear()
+        .map_err(|error| ApiError::status(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Default, Deserialize)]
+struct BackupExportQuery {
+    #[serde(default)]
+    include_secrets: bool,
+}
+
+async fn export_config_backup(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BackupExportQuery>,
+) -> Result<Response, ApiError> {
+    let config = state.config.clone();
+    let include_secrets = query.include_secrets;
+    let bundle =
+        tokio::task::spawn_blocking(move || backup::export_backup(&config, include_secrets))
+            .await
+            .map_err(|error| {
+                ApiError::status(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+            })?
+            .map_err(|error| {
+                ApiError::status(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+            })?;
+    let body = serde_json::to_vec_pretty(&bundle).map_err(|error| {
+        ApiError::status(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+    })?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header(
+            HeaderName::from_static("content-disposition"),
+            "attachment; filename=\"camera-hub-backup.json\"",
+        )
+        .body(Body::from(body))
+        .map_err(|error| ApiError::status(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))
+}
+
+async fn import_config_backup(
+    State(state): State<Arc<AppState>>,
+    Json(bundle): Json<backup::ConfigBackupBundle>,
+) -> Result<Json<backup::BackupImportReport>, ApiError> {
+    let config = state.config.clone();
+    let report = tokio::task::spawn_blocking(move || backup::import_backup(&config, &bundle))
+        .await
+        .map_err(|error| {
+            ApiError::status(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        })?
+        .map_err(|error| ApiError::status(StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+    Ok(Json(report))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = std::env::args_os().collect::<Vec<_>>();
@@ -176,7 +255,11 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
     )?);
     let media = Arc::new(MediaStore::new(config.data_dir.clone(), settings.clone())?);
     let frames = Arc::new(FrameHub::default());
-    let ai = AiService::start(&config, settings.clone(), frames.clone())?;
+    let system = Arc::new(system::SystemMonitor::new(config.data_dir.clone()));
+    let events = events::EventTimeline::load(config.settings_file.with_file_name("events.json"));
+    let running_marker = config.settings_file.with_file_name("running.marker");
+    let unexpected_restart = ops_alerts::mark_server_start(&running_marker);
+    let ai = AiService::start(&config, settings.clone(), frames.clone(), system.clone())?;
     let qq = QqService::start(&config)?;
     let ddns = Arc::new(DdnsControl::load(
         config.ddns_config_file.clone(),
@@ -209,6 +292,8 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
             voice,
             voice_studio,
             frames,
+            system,
+            events,
         },
     ));
     spawn_cleaner(media, ai);
@@ -350,6 +435,9 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
             post(synthesize_voice_studio),
         )
         .route("/api/v1/system/status", get(system_status))
+        .route("/api/v1/events", get(list_events).delete(clear_events))
+        .route("/api/v1/backup/export", get(export_config_backup))
+        .route("/api/v1/backup/import", post(import_config_backup))
         .route("/api/v1/moq/status", get(moq_status))
         .route(
             "/api/v1/benchmark/{session_id}",
@@ -407,17 +495,20 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
         tracing::warn!("remote control needs a Hub build with --features remote-control");
     }
     #[cfg(feature = "remote-control")]
-    let (app, remote_control_task) = if let Some(bind) = config.remote_control_bind {
+    let (app, remote_control_task, phone_probe) = if let Some(bind) = config.remote_control_bind {
         match remote_control::start(&config, bind, certificates.clone(), web_auth).await {
-            Ok((routes, task)) => (app.merge(routes), Some(task)),
+            Ok((routes, task, probe)) => (app.merge(routes), Some(task), Some(probe)),
             Err(error) => {
                 error!(%error, %bind, "remote control unavailable");
-                (app, None)
+                (app, None, None)
             }
         }
     } else {
-        (app, None)
+        (app, None, None)
     };
+    #[cfg(not(feature = "remote-control"))]
+    let phone_probe: Option<ops_alerts::PhoneHealthProbe> = None;
+    let ops_alert_task = ops_alerts::spawn(state.clone(), phone_probe, unexpected_restart);
     let bind = config.tls_bind;
     let tls_app = app.clone().layer(Extension(auth::TransportSecurity {
         secure: true,
@@ -460,12 +551,14 @@ async fn run_server(arguments: Vec<OsString>) -> Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await;
     state.components.shutdown().await;
+    ops_alert_task.abort();
     certificate_task.abort();
     tls_task.abort();
     #[cfg(feature = "remote-control")]
     if let Some(task) = remote_control_task {
         task.abort();
     }
+    ops_alerts::clear_server_marker(&running_marker);
     serve_result.context("serve camera-hub")?;
     Ok(())
 }
@@ -2307,6 +2400,22 @@ mod tests {
         let decoded = decode_link_packet(&packet).unwrap();
         assert_eq!(decoded.4, Some(1_765_000_000_123_456));
         assert_eq!(decoded.5, [1, 2, 3]);
+    }
+
+    #[test]
+    fn matches_chp1_v2_cross_repo_golden_vector() {
+        let bytes = hex::decode(
+            "434850310102000100000007000000000001e240000000060006454216093240000000016588",
+        )
+        .unwrap();
+        let (kind, flags, seq, pts_us, capture_epoch_us, payload) =
+            decode_link_packet(&bytes).unwrap();
+        assert_eq!(kind, 1);
+        assert_eq!(flags, 1);
+        assert_eq!(seq, 7);
+        assert_eq!(pts_us, 123_456);
+        assert_eq!(capture_epoch_us, Some(1_765_000_000_123_456));
+        assert_eq!(payload, [0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
     }
 
     #[test]

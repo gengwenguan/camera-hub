@@ -174,12 +174,50 @@
                     <strong id="hostDisk">--</strong>
                     <small id="hostDiskDetail">等待采样</small>
                 </article>
+                <article>
+                    <span>电池与温度</span>
+                    <strong id="hostBattery">--</strong>
+                    <small id="hostBatteryDetail">不可用</small>
+                </article>
             </div>
         </section>
 
         <section class="panel" data-view="resources" hidden>
             <div class="panel-heading"><h2>后台服务</h2><span class="panel-note">状态来自当前 Hub</span></div>
             <div id="resourceServices" class="service-list"><div class="empty">正在读取服务状态…</div></div>
+        </section>
+
+        <section class="panel" data-view="resources" hidden>
+            <div class="panel-heading">
+                <div>
+                    <p class="eyebrow">BACKUP &amp; MIGRATION</p>
+                    <h2>配置备份与恢复</h2>
+                </div>
+                <span class="panel-note" id="backupStatus">导出不含会话与 TLS 私钥</span>
+            </div>
+            <div class="button-row">
+                <button class="button ghost" id="exportSanitizedBackup" type="button">导出脱敏配置</button>
+                <button class="button ghost" id="exportFullBackup" type="button">导出完整配置（含密钥）</button>
+                <label class="button ghost">
+                    选择备份文件
+                    <input id="importBackupFile" type="file" accept="application/json,.json" hidden>
+                </label>
+                <button class="button primary" id="importBackupButton" type="button" disabled>导入恢复</button>
+            </div>
+        </section>
+
+        <section class="panel" data-view="resources" hidden>
+            <div class="panel-heading">
+                <div>
+                    <p class="eyebrow">EVENT TIMELINE</p>
+                    <h2>全屋异常事件时间线</h2>
+                </div>
+                <div class="button-row">
+                    <button class="button ghost" id="refreshEventsButton" type="button">刷新事件</button>
+                    <button class="button danger" id="clearEventsButton" type="button">清空记录</button>
+                </div>
+            </div>
+            <div id="hubEventList" class="service-list"><div class="empty">暂无异常事件</div></div>
         </section>
 
         <section class="panel" data-view="overview">

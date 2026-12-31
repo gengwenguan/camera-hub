@@ -665,3 +665,23 @@ async fn multiple_viewers_release_only_their_own_subscription_and_share_progress
     drop(remaining);
     demand(&video, false).await;
 }
+
+#[test]
+fn validates_screen_v1_cross_repo_golden_envelope() {
+    let header = r#"{"version":1,"generation":"1","screenEpoch":"7","timestampUs":"1033333","codec":"avc1.42c00a","width":32,"height":32,"keyFrame":true}"#;
+    let mut raw = BytesMut::new();
+    raw.put_u32(header.len() as u32);
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+    let frozen = raw.freeze();
+    let header_len = u32::from_be_bytes(frozen[..4].try_into().unwrap()) as usize;
+    let parsed: Value = serde_json::from_slice(&frozen[4..4 + header_len]).unwrap();
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(parsed["timestampUs"], "1033333");
+    assert_eq!(parsed["codec"], "avc1.42c00a");
+    assert_eq!(parsed["keyFrame"], true);
+    assert_eq!(
+        &frozen[4 + header_len..],
+        &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88]
+    );
+}

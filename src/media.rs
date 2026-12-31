@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,10 +35,22 @@ pub struct Recording {
     pub active: bool,
 }
 
+#[derive(Clone, Debug)]
+struct IndexedRecording {
+    size: u64,
+    modified_epoch: u64,
+}
+
+#[derive(Default)]
+struct DeviceRecordingIndex {
+    days: BTreeMap<String, BTreeMap<String, IndexedRecording>>,
+}
+
 pub struct MediaStore {
     root: PathBuf,
     settings: Arc<HubSettingsStore>,
-    recorders: Mutex<BTreeMap<String, DeviceRecorder>>,
+    recorders: RwLock<BTreeMap<String, Arc<Mutex<DeviceRecorder>>>>,
+    index: RwLock<BTreeMap<String, DeviceRecordingIndex>>,
 }
 
 impl MediaStore {
@@ -48,21 +60,81 @@ impl MediaStore {
         Ok(Self {
             root,
             settings,
-            recorders: Mutex::new(BTreeMap::new()),
+            recorders: RwLock::new(BTreeMap::new()),
+            index: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    fn device_recorder(&self, device_id: &str) -> Arc<Mutex<DeviceRecorder>> {
+        if let Some(existing) = self
+            .recorders
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(device_id)
+            .cloned()
+        {
+            return existing;
+        }
+        let mut recorders = self
+            .recorders
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        recorders
+            .entry(device_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(DeviceRecorder::new(self.root.join(device_id)))))
+            .clone()
+    }
+
+    fn ensure_index_loaded(&self, device_id: &str) {
+        if self
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(device_id)
+        {
+            return;
+        }
+        let loaded = scan_device_index(&self.root.join(device_id).join("record"));
+        let mut index = self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        index.entry(device_id.to_owned()).or_insert(loaded);
+    }
+
+    fn update_index_entry(&self, device_id: &str, path: &Path, size: u64) {
+        let Some((date, name)) = recording_key_from_path(path) else {
+            return;
+        };
+        let modified_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut index = self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(device_index) = index.get_mut(device_id) {
+            device_index
+                .days
+                .entry(date)
+                .or_default()
+                .insert(
+                    name,
+                    IndexedRecording {
+                        size,
+                        modified_epoch,
+                    },
+                );
+        }
     }
 
     pub fn set_init(&self, device_id: &str, data: &[u8]) -> Result<()> {
         if data.len() < 8 || data.get(4..8) != Some(b"ftyp") {
             bail!("media init does not start with ftyp");
         }
-        let mut recorders = self
-            .recorders
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let recorder = recorders
-            .entry(device_id.to_owned())
-            .or_insert_with(|| DeviceRecorder::new(self.root.join(device_id)));
+        let recorder = self.device_recorder(device_id);
+        let mut recorder = recorder.lock().unwrap_or_else(|error| error.into_inner());
         if recorder.file.is_some() {
             recorder.stop()?;
         }
@@ -74,48 +146,59 @@ impl MediaStore {
         if data.len() < 8 || data.get(4..8) != Some(b"moof") {
             bail!("media fragment does not start with moof");
         }
-        let mut recorders = self
-            .recorders
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let recorder = recorders
-            .entry(device_id.to_owned())
-            .or_insert_with(|| DeviceRecorder::new(self.root.join(device_id)));
+        let recorder = self.device_recorder(device_id);
         let settings = self.settings.current();
-        if settings.record_enabled {
-            recorder.write_fragment(data, settings.segment_seconds, true)?;
-        } else {
-            recorder.stop()?;
+        let status = {
+            let mut recorder = recorder.lock().unwrap_or_else(|error| error.into_inner());
+            if settings.record_enabled {
+                recorder.write_fragment(data, settings.segment_seconds, true)?;
+            } else {
+                recorder.stop()?;
+            }
+            recorder.status(device_id)
+        };
+        if status.recording {
+            self.update_index_entry(device_id, Path::new(&status.file), status.bytes);
         }
-        Ok(recorder.status(device_id))
+        Ok(status)
     }
 
     pub fn statuses(&self) -> Vec<MediaStatus> {
-        self.recorders
-            .lock()
+        let entries: Vec<(String, Arc<Mutex<DeviceRecorder>>)> = self
+            .recorders
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .map(|(device_id, recorder)| recorder.status(device_id))
+            .map(|(id, recorder)| (id.clone(), recorder.clone()))
+            .collect();
+        entries
+            .into_iter()
+            .map(|(device_id, recorder)| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .status(&device_id)
+            })
             .collect()
     }
 
     pub fn record_days(&self, device_id: &str) -> Result<Vec<RecordDay>> {
-        let root = self.root.join(device_id).join("record");
-        let entries = match fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+        self.ensure_index_loaded(device_id);
+        let index = self
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(device_index) = index.get(device_id) else {
+            return Ok(Vec::new());
         };
-        let mut days = entries
-            .flatten()
-            .filter_map(|entry| {
-                let file_type = entry.file_type().ok()?;
-                let date = entry.file_name().to_string_lossy().into_owned();
-                if !file_type.is_dir() || !valid_date(&date) {
-                    return None;
-                }
-                let (files, bytes) = recording_totals(&entry.path(), &date);
-                Some(RecordDay { date, files, bytes })
+        let mut days = device_index
+            .days
+            .iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .map(|(date, entries)| RecordDay {
+                date: date.clone(),
+                files: entries.len() as u64,
+                bytes: entries.values().map(|entry| entry.size).sum(),
             })
             .collect::<Vec<_>>();
         days.sort_by(|left, right| right.date.cmp(&left.date));
@@ -126,27 +209,28 @@ impl MediaStore {
         if !valid_date(date) {
             bail!("invalid record date");
         }
+        self.ensure_index_loaded(device_id);
         let active = self
             .recorders
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .get(device_id)
-            .map(|recorder| recorder.current.clone());
-        let root = self.root.join(device_id).join("record").join(date);
-        let entries = match fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+            .cloned()
+            .and_then(|recorder| {
+                let guard = recorder.lock().unwrap_or_else(|error| error.into_inner());
+                guard.file.is_some().then(|| guard.current.clone())
+            });
+        let index = self
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(day_entries) = index.get(device_id).and_then(|d| d.days.get(date)) else {
+            return Ok(Vec::new());
         };
-        let mut recordings = entries
-            .flatten()
-            .filter_map(|entry| {
-                let file_type = entry.file_type().ok()?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !file_type.is_file() || !valid_recording_name(&name, date) {
-                    return None;
-                }
-                let metadata = entry.metadata().ok()?;
+        let mut recordings = day_entries
+            .iter()
+            .filter_map(|(name, entry)| {
+                let path = self.root.join(device_id).join("record").join(date).join(name);
                 Some(Recording {
                     time: format!(
                         "{}:{}:{}",
@@ -154,15 +238,10 @@ impl MediaStore {
                         name.get(11..13)?,
                         name.get(13..15)?
                     ),
-                    active: active.as_ref().is_some_and(|path| path == &entry.path()),
-                    name,
-                    size: metadata.len(),
-                    modified_epoch: metadata
-                        .modified()
-                        .unwrap_or(UNIX_EPOCH)
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
+                    active: active.as_ref().is_some_and(|current| current == &path),
+                    name: name.clone(),
+                    size: entry.size,
+                    modified_epoch: entry.modified_epoch,
                 })
             })
             .collect::<Vec<_>>();
@@ -183,41 +262,121 @@ impl MediaStore {
     }
 
     pub fn clean(&self) -> Result<()> {
-        let recorders = self
+        // Snapshot active paths briefly and release all recorder locks before disk I/O.
+        let recorders: Vec<Arc<Mutex<DeviceRecorder>>> = self
             .recorders
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let current = recorders
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
             .values()
-            .filter(|recorder| recorder.file.is_some())
-            .map(|recorder| recorder.current.clone())
+            .cloned()
+            .collect();
+        let current = recorders
+            .into_iter()
+            .filter_map(|recorder| {
+                let guard = recorder.lock().unwrap_or_else(|error| error.into_inner());
+                guard.file.is_some().then(|| guard.current.clone())
+            })
             .collect::<BTreeSet<_>>();
         let settings = self.settings.current();
-        clean_files(
+        let removed = clean_files(
             &self.root,
             &current,
             settings.retain_days,
             settings.max_bytes,
-        )
+        )?;
+        if !removed.is_empty() {
+            let mut index = self
+                .index
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            for path in removed {
+                if let Some((device_id, date, name)) =
+                    recording_device_key_from_path(&self.root, &path)
+                    && let Some(device_index) = index.get_mut(&device_id)
+                    && let Some(day) = device_index.days.get_mut(&date)
+                {
+                    day.remove(&name);
+                    if day.is_empty() {
+                        device_index.days.remove(&date);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-fn recording_totals(root: &Path, date: &str) -> (u64, u64) {
-    fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file_type = entry.file_type().ok()?;
+fn scan_device_index(record_root: &Path) -> DeviceRecordingIndex {
+    let mut index = DeviceRecordingIndex::default();
+    let Ok(days) = fs::read_dir(record_root) else {
+        return index;
+    };
+    for day in days.flatten() {
+        let Ok(file_type) = day.file_type() else {
+            continue;
+        };
+        let date = day.file_name().to_string_lossy().into_owned();
+        if !file_type.is_dir() || !valid_date(&date) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(day.path()) else {
+            continue;
+        };
+        let mut day_map = BTreeMap::new();
+        for entry in entries.flatten() {
+            let Ok(entry_type) = entry.file_type() else {
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !file_type.is_file() || !valid_recording_name(&name, date) {
-                return None;
+            if !entry_type.is_file() || !valid_recording_name(&name, &date) {
+                continue;
             }
-            Some(entry.metadata().ok()?.len())
-        })
-        .fold((0u64, 0u64), |(files, bytes), size| {
-            (files.saturating_add(1), bytes.saturating_add(size))
-        })
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let modified_epoch = metadata
+                .modified()
+                .unwrap_or(UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            day_map.insert(
+                name,
+                IndexedRecording {
+                    size: metadata.len(),
+                    modified_epoch,
+                },
+            );
+        }
+        if !day_map.is_empty() {
+            index.days.insert(date, day_map);
+        }
+    }
+    index
+}
+
+fn recording_key_from_path(path: &Path) -> Option<(String, String)> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let date = path.parent()?.file_name()?.to_string_lossy().into_owned();
+    if valid_date(&date) && valid_recording_name(&name, &date) {
+        Some((date, name))
+    } else {
+        None
+    }
+}
+
+fn recording_device_key_from_path(root: &Path, path: &Path) -> Option<(String, String, String)> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = rel.iter();
+    let device_id = parts.next()?.to_string_lossy().into_owned();
+    let record_dir = parts.next()?.to_string_lossy();
+    let date = parts.next()?.to_string_lossy().into_owned();
+    let name = parts.next()?.to_string_lossy().into_owned();
+    if record_dir == "record" && valid_date(&date) && valid_recording_name(&name, &date) {
+        Some((device_id, date, name))
+    } else {
+        None
+    }
 }
 
 fn valid_date(value: &str) -> bool {
@@ -455,7 +614,8 @@ fn clean_files(
     current: &BTreeSet<PathBuf>,
     retain_days: u64,
     max_bytes: u64,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
     let mut files = Vec::new();
     collect_files(root, &mut files)?;
     let cutoff = SystemTime::now()
@@ -463,7 +623,9 @@ fn clean_files(
         .unwrap_or(SystemTime::UNIX_EPOCH);
     for file in &files {
         if file.modified < cutoff && !protected(&file.path, current) {
-            remove_pair(&file.path);
+            if remove_pair(&file.path) > 0 {
+                removed.push(file.path.clone());
+            }
         }
     }
 
@@ -473,7 +635,7 @@ fn clean_files(
     let mut total = files.iter().map(|file| file.size).sum::<u64>();
     let target = max_bytes.saturating_mul(9) / 10;
     if total <= max_bytes {
-        return Ok(());
+        return Ok(removed);
     }
     for file in files {
         if total <= target {
@@ -482,9 +644,13 @@ fn clean_files(
         if protected(&file.path, current) {
             continue;
         }
-        total = total.saturating_sub(remove_pair(&file.path));
+        let freed = remove_pair(&file.path);
+        if freed > 0 {
+            total = total.saturating_sub(freed);
+            removed.push(file.path);
+        }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn collect_files(root: &Path, output: &mut Vec<StoredFile>) -> Result<()> {
@@ -915,6 +1081,66 @@ mod tests {
         assert_eq!(records[0].size, 7);
         assert!(!records[0].active);
         assert!(store.recordings("front", "../20260810").is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_index_tracks_writes_and_cleanup_protects_active_file() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "camera-hub-index-clean-{}-{nonce}",
+            std::process::id()
+        ));
+        let old_dir = root.join("front/record/20260801");
+        fs::create_dir_all(&old_dir).unwrap();
+        let old_file = old_dir.join("20260801_000000.mp4");
+        fs::write(&old_file, b"old-data").unwrap();
+        File::options()
+            .write(true)
+            .open(&old_file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+            .unwrap();
+
+        let settings = Arc::new(
+            HubSettingsStore::load(
+                root.join("hub-settings.json"),
+                crate::settings::HubSettings {
+                    ai_enabled: false,
+                    ai_interval_ms: 1000,
+                    ai_threshold: 0.3,
+                    ai_min_person_area_ratio: 0.02,
+                    ai_min_snapshot_seconds: 10,
+                    ai_snapshot_max_count: 500,
+                    ai_snapshot_quality: 95,
+                    segment_seconds: 600,
+                    max_bytes: 1024 * 1024,
+                    retain_days: 7,
+                    record_enabled: true,
+                    voice_studio_enabled: true,
+                },
+            )
+            .unwrap(),
+        );
+        let store = MediaStore::new(root.clone(), settings).unwrap();
+        // Hydrate index before writes.
+        assert_eq!(store.record_days("front").unwrap().len(), 1);
+        store.set_init("front", b"\0\0\0\x08ftyp").unwrap();
+        store.write_fragment("front", b"\0\0\0\x08moof").unwrap();
+        assert_eq!(store.record_days("front").unwrap().len(), 2);
+
+        store.clean().unwrap();
+        assert!(!old_file.exists());
+        let days = store.record_days("front").unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].files, 1);
+        let active_list = store.recordings("front", &days[0].date).unwrap();
+        assert_eq!(active_list.len(), 1);
+        assert!(active_list[0].active);
 
         fs::remove_dir_all(root).unwrap();
     }

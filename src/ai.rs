@@ -1,7 +1,9 @@
 use crate::config::Config;
 use crate::frames::FrameHub;
+use crate::h264_sps::{FrameGeometry, parse_sps_dimensions};
 use crate::inference_lock::InferenceLock;
 use crate::settings::HubSettingsStore;
+use crate::system::SystemMonitor;
 use anyhow::{Context, Result, bail};
 use chrono::{Duration as ChronoDuration, Timelike, Utc};
 use ort::session::Session;
@@ -9,10 +11,11 @@ use ort::value::TensorRef;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,14 +23,11 @@ use tracing::warn;
 
 const INPUT: usize = 416;
 const FRAME_BYTES: usize = INPUT * INPUT * 3;
-const CONTENT_HEIGHT: usize = 312;
-const SNAPSHOT_BYTES: usize = INPUT * CONTENT_HEIGHT * 3;
-const SOURCE_WIDTH: f32 = 640.0;
-const SOURCE_HEIGHT: f32 = 480.0;
-const MODEL_CONTENT_HEIGHT: f32 = CONTENT_HEIGHT as f32;
 const MAX_DETECTIONS: usize = 10;
 const NMS_IOU_THRESHOLD: f32 = 0.45;
 const YOLOX_STRIDES: [usize; 3] = [8, 16, 32];
+const H264_AUD_NAL: &[u8] = &[0, 0, 0, 1, 0x09, 0xF0];
+const DECODER_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 struct Detection {
@@ -64,6 +64,17 @@ pub struct AiStatus {
     pub last_inference_ms: f64,
     pub last_snapshot: String,
     pub last_error: String,
+    pub thermal_throttled: bool,
+    pub host_temperature_c: Option<f32>,
+    pub persistent_decoder_restarts: u64,
+}
+
+pub fn effective_ai_interval_ms(base_ms: u64, temperature_c: Option<f32>) -> (u64, bool) {
+    match temperature_c {
+        Some(temp) if temp >= 46.0 => (base_ms.saturating_mul(4).max(10_000), true),
+        Some(temp) if temp >= 42.0 => (base_ms.saturating_mul(2).max(5_000), true),
+        _ => (base_ms, false),
+    }
 }
 
 pub struct AiService {
@@ -80,6 +91,7 @@ impl AiService {
         config: &Config,
         settings: Arc<HubSettingsStore>,
         frames: Arc<FrameHub>,
+        system: Arc<SystemMonitor>,
     ) -> Result<Arc<Self>> {
         let initial = settings.current();
         let status = Arc::new(Mutex::new(AiStatus {
@@ -101,6 +113,9 @@ impl AiService {
             last_inference_ms: 0.0,
             last_snapshot: String::new(),
             last_error: String::new(),
+            thermal_throttled: false,
+            host_temperature_c: None,
+            persistent_decoder_restarts: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let cleanup = Arc::new(Mutex::new(()));
@@ -121,6 +136,7 @@ impl AiService {
                         worker,
                         thread_settings,
                         frames,
+                        system,
                         thread_status,
                         thread_cleanup,
                         thread_stop,
@@ -180,11 +196,12 @@ fn ai_loop(
     config: AiConfig,
     settings: Arc<HubSettingsStore>,
     frames: Arc<FrameHub>,
+    system: Arc<SystemMonitor>,
     status: Arc<Mutex<AiStatus>>,
     cleanup: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
 ) {
-    if let Err(error) = run_ai(config, settings, frames, status.clone(), cleanup, stop) {
+    if let Err(error) = run_ai(config, settings, frames, system, status.clone(), cleanup, stop) {
         let mut current = status.lock().unwrap_or_else(|error| error.into_inner());
         current.running = false;
         current.available = false;
@@ -196,6 +213,7 @@ fn run_ai(
     config: AiConfig,
     settings: Arc<HubSettingsStore>,
     frames: Arc<FrameHub>,
+    system: Arc<SystemMonitor>,
     status: Arc<Mutex<AiStatus>>,
     cleanup: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
@@ -220,16 +238,25 @@ fn run_ai(
 
     let mut snapshots = BTreeMap::<String, Instant>::new();
     let mut processed = BTreeMap::<String, u32>::new();
+    let mut geometries = BTreeMap::<String, FrameGeometry>::new();
+    let mut decoder = PersistentH264Decoder::default();
+    let mut input_buf = vec![0f32; FRAME_BYTES];
     while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let current_settings = settings.current();
+        let host_temperature_c = system.battery().temperature_c;
+        let (effective_interval_ms, thermal_throttled) =
+            effective_ai_interval_ms(current_settings.ai_interval_ms, host_temperature_c);
         {
             let mut current = status.lock().unwrap_or_else(|error| error.into_inner());
             current.enabled = current_settings.ai_enabled;
-            current.interval_ms = current_settings.ai_interval_ms;
+            current.interval_ms = effective_interval_ms;
             current.threshold = current_settings.ai_threshold;
             current.min_person_area_ratio = current_settings.ai_min_person_area_ratio;
             current.snapshot_quality = current_settings.ai_snapshot_quality;
+            current.thermal_throttled = thermal_throttled;
+            current.host_temperature_c = host_temperature_c;
+            current.persistent_decoder_restarts = decoder.restarts;
         }
         if !current_settings.ai_enabled {
             sleep_interruptible(&stop, Duration::from_millis(250));
@@ -243,7 +270,17 @@ fn run_ai(
                 continue;
             }
             processed.insert(device_id.clone(), keyframe.sequence);
-            let frame = match decode_h264(&keyframe.data) {
+            let geom = if let Some((w, h)) = parse_sps_dimensions(&keyframe.data) {
+                let detected = FrameGeometry::from_source(w, h, INPUT as u32);
+                geometries.insert(device_id.clone(), detected);
+                detected
+            } else {
+                geometries
+                    .get(&device_id)
+                    .copied()
+                    .unwrap_or_else(FrameGeometry::default_vga)
+            };
+            let frame = match decoder.decode(&device_id, &keyframe.data, geom) {
                 Ok(frame) => frame,
                 Err(error) => {
                     update_error(&status, &device_id, error);
@@ -256,6 +293,8 @@ fn run_ai(
                 infer_person(
                     &mut session,
                     &frame,
+                    &mut input_buf,
+                    geom,
                     current_settings.ai_threshold,
                     current_settings.ai_min_person_area_ratio,
                 )
@@ -280,6 +319,7 @@ fn run_ai(
                     &config.data_dir,
                     &device_id,
                     &frame,
+                    geom,
                     &result.detections,
                     current_settings.ai_snapshot_quality,
                 ) {
@@ -308,6 +348,7 @@ fn run_ai(
             current.last_device_id.clone_from(&device_id);
             current.last_confidence = confidence;
             current.last_inference_ms = inference_ms;
+            current.persistent_decoder_restarts = decoder.restarts;
             if snapshot.is_none() {
                 if let Some(error) = &snapshot_error {
                     current.snapshot_failure_count =
@@ -324,14 +365,178 @@ fn run_ai(
         }
         sleep_interruptible(
             &stop,
-            Duration::from_millis(current_settings.ai_interval_ms)
-                .saturating_sub(started.elapsed()),
+            Duration::from_millis(effective_interval_ms).saturating_sub(started.elapsed()),
         );
     }
     Ok(())
 }
 
-fn decode_h264(access_unit: &[u8]) -> Result<Vec<u8>> {
+struct PersistentDecoderProcess {
+    geom: FrameGeometry,
+    primed: bool,
+    child: Child,
+    stdin: ChildStdin,
+    frames: Receiver<Result<Vec<u8>>>,
+    _reader: JoinHandle<()>,
+}
+
+impl PersistentDecoderProcess {
+    fn spawn(geom: FrameGeometry) -> Result<Self> {
+        let filter = geom.pad_filter(INPUT as u32);
+        let mut child = crate::platform::ffmpeg_command()
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "+nobuffer",
+                "-flags",
+                "low_delay",
+                "-threads",
+                "1",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-fpsprobesize",
+                "0",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-fps_mode",
+                "passthrough",
+                "-vf",
+            ])
+            .arg(filter)
+            .args([
+                "-pix_fmt",
+                "bgr24",
+                "-f",
+                "rawvideo",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start persistent FFmpeg AI decoder")?;
+        let stdin = child.stdin.take().context("open persistent FFmpeg stdin")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("open persistent FFmpeg stdout")?;
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
+        let reader = thread::Builder::new()
+            .name("camera-hub-ai-dec-out".to_owned())
+            .spawn(move || {
+                loop {
+                    let mut buf = vec![0u8; FRAME_BYTES];
+                    match stdout.read_exact(&mut buf) {
+                        Ok(()) => {
+                            if tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(anyhow::anyhow!(
+                                "persistent FFmpeg stdout closed: {error}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            geom,
+            primed: false,
+            child,
+            stdin,
+            frames: rx,
+            _reader: reader,
+        })
+    }
+
+    fn decode_one(&mut self, access_unit: &[u8]) -> Result<Vec<u8>> {
+        // FFmpeg's raw h264 pipe holds 2 frames internally before emitting the first;
+        // prime the first IDR 3x so steady-state calls remain 1-in / 1-out.
+        let repeats = if self.primed { 1 } else { 3 };
+        for _ in 0..repeats {
+            self.stdin
+                .write_all(access_unit)
+                .context("write H264 keyframe to persistent FFmpeg")?;
+            self.stdin
+                .write_all(H264_AUD_NAL)
+                .context("write AUD delimiter to persistent FFmpeg")?;
+        }
+        self.stdin.flush().context("flush persistent FFmpeg stdin")?;
+        self.primed = true;
+        let mut frame = self
+            .frames
+            .recv_timeout(DECODER_READ_TIMEOUT)
+            .map_err(|error| anyhow::anyhow!("persistent FFmpeg decode timeout: {error}"))??;
+        while let Ok(Ok(newer)) = self.frames.try_recv() {
+            frame = newer;
+        }
+        Ok(frame)
+    }
+}
+
+impl Drop for PersistentDecoderProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct PersistentH264Decoder {
+    processes: BTreeMap<String, PersistentDecoderProcess>,
+    restarts: u64,
+}
+
+impl PersistentH264Decoder {
+    fn decode(&mut self, device_id: &str, access_unit: &[u8], geom: FrameGeometry) -> Result<Vec<u8>> {
+        if self
+            .processes
+            .get(device_id)
+            .is_some_and(|p| p.geom != geom)
+        {
+            self.processes.remove(device_id);
+            self.restarts = self.restarts.saturating_add(1);
+        }
+        if !self.processes.contains_key(device_id) {
+            match PersistentDecoderProcess::spawn(geom) {
+                Ok(proc) => {
+                    self.processes.insert(device_id.to_owned(), proc);
+                }
+                Err(error) => {
+                    self.restarts = self.restarts.saturating_add(1);
+                    warn!(device_id, error = %format!("{error:#}"), "persistent FFmpeg spawn failed; using oneshot");
+                    return decode_h264_oneshot(access_unit, geom);
+                }
+            }
+        }
+        let result = self
+            .processes
+            .get_mut(device_id)
+            .unwrap()
+            .decode_one(access_unit);
+        match result {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                warn!(device_id, error = %format!("{error:#}"), "persistent FFmpeg failed; falling back to oneshot");
+                self.processes.remove(device_id);
+                self.restarts = self.restarts.saturating_add(1);
+                decode_h264_oneshot(access_unit, geom)
+            }
+        }
+    }
+}
+
+fn decode_h264_oneshot(access_unit: &[u8], geom: FrameGeometry) -> Result<Vec<u8>> {
     let mut child = crate::platform::ffmpeg_command()
         .args([
             "-hide_banner",
@@ -342,17 +547,9 @@ fn decode_h264(access_unit: &[u8]) -> Result<Vec<u8>> {
             "-i",
             "pipe:0",
         ])
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=416:312,pad=416:416:0:0:color=0x727272",
-            "-pix_fmt",
-            "bgr24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
+        .args(["-frames:v", "1", "-vf"])
+        .arg(geom.pad_filter(INPUT as u32))
+        .args(["-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -385,25 +582,27 @@ fn decode_h264(access_unit: &[u8]) -> Result<Vec<u8>> {
 fn infer_person(
     session: &mut Session,
     frame: &[u8],
+    input: &mut [f32],
+    geom: FrameGeometry,
     threshold: f32,
     min_person_area_ratio: f32,
 ) -> Result<PersonInference> {
     let plane = INPUT * INPUT;
-    let mut input = vec![0f32; FRAME_BYTES];
     for (index, pixel) in frame.chunks_exact(3).enumerate() {
         input[index] = f32::from(pixel[0]);
         input[plane + index] = f32::from(pixel[1]);
         input[plane * 2 + index] = f32::from(pixel[2]);
     }
-    let tensor = TensorRef::from_array_view(([1usize, 3, INPUT, INPUT], input.as_slice()))
+    let tensor = TensorRef::from_array_view(([1usize, 3, INPUT, INPUT], &*input))
         .map_err(ort_error)?;
     let outputs = session.run(ort::inputs![tensor]).map_err(ort_error)?;
     let (_, values) = outputs[0].try_extract_tensor::<f32>().map_err(ort_error)?;
-    decode_people(values, threshold, min_person_area_ratio)
+    decode_people(values, geom, threshold, min_person_area_ratio)
 }
 
 fn decode_people(
     values: &[f32],
+    geom: FrameGeometry,
     threshold: f32,
     min_person_area_ratio: f32,
 ) -> Result<PersonInference> {
@@ -411,8 +610,12 @@ fn decode_people(
     if values.len() % ATTRIBUTES != 0 {
         bail!("unexpected YOLOX output length {}", values.len());
     }
-    let scale_x = SOURCE_WIDTH / INPUT as f32;
-    let scale_y = SOURCE_HEIGHT / MODEL_CONTENT_HEIGHT;
+    let source_w = geom.source_width as f32;
+    let source_h = geom.source_height as f32;
+    let content_w = geom.scaled_width as f32;
+    let content_h = geom.scaled_height as f32;
+    let scale_x = source_w / content_w;
+    let scale_y = source_h / content_h;
     let mut confidence = 0.0f32;
     let prediction_count = values.len() / ATTRIBUTES;
     let expected_count = YOLOX_STRIDES
@@ -432,10 +635,10 @@ fn decode_people(
                 return None;
             }
             let (center_x, center_y, width, height) = decode_yolox_box(index, prediction)?;
-            let left = (center_x - width * 0.5).clamp(0.0, INPUT as f32);
-            let top = (center_y - height * 0.5).clamp(0.0, MODEL_CONTENT_HEIGHT);
-            let right = (center_x + width * 0.5).clamp(0.0, INPUT as f32);
-            let bottom = (center_y + height * 0.5).clamp(0.0, MODEL_CONTENT_HEIGHT);
+            let left = (center_x - width * 0.5).clamp(0.0, content_w);
+            let top = (center_y - height * 0.5).clamp(0.0, content_h);
+            let right = (center_x + width * 0.5).clamp(0.0, content_w);
+            let bottom = (center_y + height * 0.5).clamp(0.0, content_h);
             let detection = Detection {
                 x: left * scale_x,
                 y: top * scale_y,
@@ -445,7 +648,7 @@ fn decode_people(
             };
             (right > left + 1.0
                 && bottom > top + 1.0
-                && person_area_ratio(&detection) >= min_person_area_ratio)
+                && person_area_ratio(&detection, geom) >= min_person_area_ratio)
                 .then_some(detection)
         })
         .collect::<Vec<_>>();
@@ -468,8 +671,8 @@ fn decode_people(
     })
 }
 
-fn person_area_ratio(detection: &Detection) -> f32 {
-    detection.width * detection.height / (SOURCE_WIDTH * SOURCE_HEIGHT)
+fn person_area_ratio(detection: &Detection, geom: FrameGeometry) -> f32 {
+    detection.width * detection.height / (geom.source_width as f32 * geom.source_height as f32)
 }
 
 fn decode_yolox_box(index: usize, prediction: &[f32]) -> Option<(f32, f32, f32, f32)> {
@@ -508,18 +711,38 @@ fn intersection_over_union(left: &Detection, right: &Detection) -> f32 {
     }
 }
 
+fn extract_active_bgr(frame: &[u8], geom: FrameGeometry) -> Result<Vec<u8>> {
+    let sw = geom.scaled_width as usize;
+    let sh = geom.scaled_height as usize;
+    let expected = INPUT * sh * 3;
+    let src = frame
+        .get(..expected)
+        .context("AI snapshot frame is shorter than its image content")?;
+    if sw == INPUT {
+        return Ok(src.to_vec());
+    }
+    let row_bytes = sw * 3;
+    let stride = INPUT * 3;
+    let mut out = Vec::with_capacity(row_bytes * sh);
+    for row in 0..sh {
+        let start = row * stride;
+        out.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    Ok(out)
+}
+
 fn save_snapshot(
     data_dir: &Path,
     device_id: &str,
     frame: &[u8],
+    geom: FrameGeometry,
     detections: &[Detection],
     quality: u8,
 ) -> Result<PathBuf> {
-    // The model's bottom padding is not part of the photograph. Trim raw rows
-    // before encoding so the APK does not need FFmpeg's crop filter.
-    let pixels = frame
-        .get(..SNAPSHOT_BYTES)
-        .context("AI snapshot frame is shorter than its image content")?;
+    // The model's padding is not part of the photograph. Trim raw pixels before
+    // encoding so the APK does not need FFmpeg's crop filter.
+    let pixels = extract_active_bgr(frame, geom)?;
+    let video_size = format!("{}x{}", geom.scaled_width, geom.scaled_height);
     let china = Utc::now() + ChronoDuration::hours(8);
     let directory = data_dir
         .join(device_id)
@@ -532,7 +755,7 @@ fn save_snapshot(
         china.nanosecond() / 1_000_000
     );
     let path = directory.join(name);
-    let filter = snapshot_filter(detections);
+    let filter = snapshot_filter(geom, detections);
     let mut child = crate::platform::ffmpeg_command()
         .args([
             "-nostdin",
@@ -544,13 +767,9 @@ fn save_snapshot(
             "-pixel_format",
             "bgr24",
             "-video_size",
-            "416x312",
-            "-i",
-            "pipe:0",
-            "-frames:v",
-            "1",
-            "-vf",
         ])
+        .arg(video_size)
+        .args(["-i", "pipe:0", "-frames:v", "1", "-vf"])
         .arg(filter)
         .arg("-q:v")
         .arg(jpeg_qscale(quality).to_string())
@@ -565,7 +784,7 @@ fn save_snapshot(
         .stdin
         .take()
         .context("FFmpeg AI snapshot stdin missing")?
-        .write_all(pixels)?;
+        .write_all(&pixels)?;
     let output = child
         .wait_with_output()
         .context("wait for FFmpeg AI snapshot")?;
@@ -681,16 +900,15 @@ fn jpeg_qscale(quality: u8) -> u8 {
     u8::try_from(2 + (distance * 29 + 49) / 99).unwrap_or(31)
 }
 
-fn snapshot_filter(detections: &[Detection]) -> String {
-    let mut filters = vec!["scale=640:480".to_owned()];
+fn snapshot_filter(geom: FrameGeometry, detections: &[Detection]) -> String {
+    let source_w = geom.source_width as f32;
+    let source_h = geom.source_height as f32;
+    let mut filters = vec![format!("scale={}:{}", geom.source_width, geom.source_height)];
     for detection in detections {
-        let x = detection.x.round().clamp(0.0, SOURCE_WIDTH - 1.0) as i32;
-        let y = detection.y.round().clamp(0.0, SOURCE_HEIGHT - 1.0) as i32;
-        let width = detection.width.round().clamp(1.0, SOURCE_WIDTH - x as f32) as i32;
-        let height = detection
-            .height
-            .round()
-            .clamp(1.0, SOURCE_HEIGHT - y as f32) as i32;
+        let x = detection.x.round().clamp(0.0, source_w - 1.0) as i32;
+        let y = detection.y.round().clamp(0.0, source_h - 1.0) as i32;
+        let width = detection.width.round().clamp(1.0, source_w - x as f32) as i32;
+        let height = detection.height.round().clamp(1.0, source_h - y as f32) as i32;
         filters.push(format!(
             "drawbox=x={x}:y={y}:w={width}:h={height}:color=0x36e6a5:t=3"
         ));
@@ -739,7 +957,7 @@ mod tests {
         prediction[3] = 160.0f32.ln() - 8.0f32.ln();
         prediction[4] = 0.9;
         prediction[5] = 0.7;
-        let result = decode_people(&values, 0.3, 0.02).unwrap();
+        let result = decode_people(&values, FrameGeometry::default_vga(), 0.3, 0.02).unwrap();
         assert!((result.confidence - 0.63).abs() < 0.0001);
         assert_eq!(result.detections.len(), 1);
         let detection = &result.detections[0];
@@ -762,7 +980,7 @@ mod tests {
             prediction[5] = 0.8;
         }
         values[(10 * 52 + 21) * 85 + 4] = 0.8;
-        let result = decode_people(&values, 0.3, 0.02).unwrap();
+        let result = decode_people(&values, FrameGeometry::default_vga(), 0.3, 0.02).unwrap();
         assert_eq!(result.detections.len(), 1);
     }
 
@@ -778,40 +996,89 @@ mod tests {
         prediction[4] = 0.9;
         prediction[5] = 0.7;
 
-        let result = decode_people(&values, 0.3, 0.02).unwrap();
+        let result = decode_people(&values, FrameGeometry::default_vga(), 0.3, 0.02).unwrap();
 
         assert!(result.detections.is_empty());
     }
 
     #[test]
     fn keeps_person_box_at_minimum_frame_area() {
+        let geom = FrameGeometry::default_vga();
         let detection = Detection {
             x: 10.0,
             y: 20.0,
-            width: SOURCE_WIDTH * 0.1,
-            height: SOURCE_HEIGHT * 0.2,
+            width: geom.source_width as f32 * 0.1,
+            height: geom.source_height as f32 * 0.2,
             confidence: 0.81,
         };
 
-        assert!((person_area_ratio(&detection) - 0.02).abs() < f32::EPSILON);
-        assert!(person_area_ratio(&detection) >= 0.02);
+        assert!((person_area_ratio(&detection, geom) - 0.02).abs() < f32::EPSILON);
+        assert!(person_area_ratio(&detection, geom) >= 0.02);
     }
 
     #[test]
     fn builds_snapshot_box_and_label_filter() {
-        let filter = snapshot_filter(&[Detection {
-            x: 10.0,
-            y: 20.0,
-            width: 100.0,
-            height: 200.0,
-            confidence: 0.81,
-        }]);
+        let filter = snapshot_filter(
+            FrameGeometry::default_vga(),
+            &[Detection {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 200.0,
+                confidence: 0.81,
+            }],
+        );
         assert!(filter.starts_with("scale=640:480"));
         assert!(filter.contains("drawbox=x=10:y=20:w=100:h=200"));
         #[cfg(not(feature = "android-app"))]
         assert!(filter.contains("text='person 0.81'"));
         #[cfg(feature = "android-app")]
         assert!(!filter.contains("drawtext"));
+    }
+
+    #[test]
+    fn maps_hd_and_portrait_geometry_and_extracts_active_bgr() {
+        let hd = FrameGeometry::from_source(1280, 720, INPUT as u32);
+        let mut values = vec![0.0f32; 85 * 3549];
+        let index = 10 * 52 + 20;
+        let prediction = &mut values[index * 85..(index + 1) * 85];
+        prediction[0] = 0.5;
+        prediction[1] = 0.5;
+        prediction[2] = 100.0f32.ln() - 8.0f32.ln();
+        prediction[3] = 120.0f32.ln() - 8.0f32.ln();
+        prediction[4] = 0.9;
+        prediction[5] = 0.9;
+        let res = decode_people(&values, hd, 0.3, 0.01).unwrap();
+        assert_eq!(res.detections.len(), 1);
+        assert!(res.detections[0].x + res.detections[0].width <= 1280.0);
+        assert!(res.detections[0].y + res.detections[0].height <= 720.0);
+        assert!(snapshot_filter(hd, &res.detections).starts_with("scale=1280:720"));
+
+        let portrait = FrameGeometry::from_source(720, 1280, INPUT as u32);
+        let mut frame = vec![0x72u8; FRAME_BYTES];
+        for row in 0..portrait.scaled_height as usize {
+            for col in 0..portrait.scaled_width as usize {
+                let off = (row * INPUT + col) * 3;
+                frame[off] = 1;
+                frame[off + 1] = 2;
+                frame[off + 2] = 3;
+            }
+        }
+        let trimmed = extract_active_bgr(&frame, portrait).unwrap();
+        assert_eq!(
+            trimmed.len(),
+            (portrait.scaled_width * portrait.scaled_height * 3) as usize
+        );
+        assert!(trimmed.chunks_exact(3).all(|p| p == [1, 2, 3]));
+    }
+
+    #[test]
+    fn thermal_throttling_scales_ai_interval() {
+        assert_eq!(effective_ai_interval_ms(1000, None), (1000, false));
+        assert_eq!(effective_ai_interval_ms(1000, Some(39.0)), (1000, false));
+        assert_eq!(effective_ai_interval_ms(1000, Some(42.5)), (5000, true));
+        assert_eq!(effective_ai_interval_ms(1000, Some(46.0)), (10_000, true));
+        assert_eq!(effective_ai_interval_ms(4000, Some(47.0)), (16_000, true));
     }
 
     #[test]

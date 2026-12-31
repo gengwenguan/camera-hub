@@ -82,7 +82,7 @@ impl Hub {
             )
             .unwrap(),
         );
-        let (app, moq_task) = super::start(
+        let (app, moq_task, _) = super::start(
             &config,
             "127.0.0.1:0".parse().unwrap(),
             certs.clone(),
