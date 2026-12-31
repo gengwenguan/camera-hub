@@ -265,7 +265,9 @@ async function request(s, path, options = {}, signal = s.abort.signal) {
     return response;
 }
 
-const MOQ_MEDIA_MS = 4000;
+const MOQ_MEDIA_MS = 5000;
+const MOQ_PLAY_STALL_MS = 10000;
+const MOQ_STALL_KEY_MS = 3000;
 const MOQ_PATH = "/api/v1/remote-control/media/moq";
 
 function stopMoq(s) {
@@ -404,9 +406,25 @@ async function readMedia(s, media, kind, accept, gap, fallback, onTrack) {
         media.autoMoq = automatic;
         const attempt = new AbortController();
         const cancel = () => attempt.abort();
-        const stop = () => { clearTimeout(timer); timer = undefined; };
-        const arm = () => { stop(); timer = setTimeout(cancel, MOQ_MEDIA_MS); };
-        let timer;
+        const stop = () => {
+            clearTimeout(timer);
+            clearTimeout(keyTimer);
+            timer = undefined;
+            keyTimer = undefined;
+        };
+        const arm = () => {
+            stop();
+            const timeout = waitingForPicture ? MOQ_MEDIA_MS : MOQ_PLAY_STALL_MS;
+            timer = setTimeout(cancel, timeout);
+            if (!waitingForPicture && kind === "video") {
+                keyTimer = setTimeout(() => {
+                    if (!attempt.signal.aborted && primary) {
+                        void request(s, "/media/keyframe", { method: "POST" }, attempt.signal).catch(() => {});
+                    }
+                }, MOQ_STALL_KEY_MS);
+            }
+        };
+        let timer, keyTimer;
         let waitingForPicture = automatic && kind === "video";
         if (waitingForPicture) media.pictureReady = () => {
             waitingForPicture = false;
@@ -439,7 +457,7 @@ async function readMedia(s, media, kind, accept, gap, fallback, onTrack) {
                             cancel();
                             return;
                         }
-                        if (!waitingForPicture || timer === undefined) arm();
+                        if (waitingForPicture || timer === undefined) arm();
                     } else if (!automatic || s.source[kind]) stop();
                     indicator.textContent = track ? "正在订阅 MoQ…" : "等待媒体来源…";
                     onTrack(track);

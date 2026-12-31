@@ -8,7 +8,7 @@ use std::task::{Poll, ready};
 
 const VIDEO_BYTES: usize = 512 * 1024;
 const VIDEO_PACKETS: usize = 512;
-const AGE: Duration = Duration::from_millis(200);
+const AGE: Duration = Duration::from_millis(350);
 const AUDIO_AGE: Duration = Duration::from_millis(120);
 const VIDEO_REPAIR: datagram::RepairOptions = datagram::RepairOptions {
     rank: 52,

@@ -2,7 +2,7 @@ use super::{Duration, Instant};
 
 // One policy per phone. Do not change a shared rendition to accommodate one
 // slow viewer; a local phone subscriber has a second veto at the encoder.
-const RATES: [u32; 4] = [1_500_000, 900_000, 480_000, 240_000];
+const RATES: [u32; 4] = [900_000, 600_000, 360_000, 200_000];
 #[derive(Default)]
 pub(super) struct Policy {
     level: usize,
@@ -25,13 +25,19 @@ impl Policy {
         if !exclusive {
             *self = Self::default();
         } else {
+            let severe = skipped > 0 || (late >= 3 && late * 2 >= sent);
             let congested =
-                skipped > 0 || (late >= 3 && late >= sent.div_ceil(4)) || self.requests > 0;
+                severe || (late >= 3 && late >= sent.div_ceil(4)) || self.requests > 0;
             self.requests = 0;
             if congested {
                 self.quiet = Some(now);
-                self.bad = self.bad.saturating_add(1);
-                if self.bad >= 2 && self.last.is_none_or(|t| now - t >= Duration::from_secs(1)) {
+                self.bad = self.bad.saturating_add(if severe { 2 } else { 1 });
+                let cooldown = if severe {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if self.bad >= 2 && self.last.is_none_or(|t| now - t >= cooldown) {
                     self.level = (self.level + 1).min(RATES.len() - 1);
                     self.bad = 0;
                     self.last = Some(now);
@@ -60,13 +66,14 @@ mod tests {
         p.request();
         assert_eq!(p.window(t, true, (0, 0, 20)), None);
         assert_eq!(p.window(at(500), true, (0, 0, 20)), None);
-        assert_eq!(p.window(at(1000), true, (1, 0, 20)), None);
-        assert_eq!(p.window(at(1500), true, (0, 9, 20)), Some(900_000));
-        assert_eq!(p.window(at(2000), true, (1, 15, 20)), None);
-        assert_eq!(p.window(at(2500), true, (2, 0, 20)), Some(480_000));
+        assert_eq!(p.window(at(1000), true, (0, 5, 20)), None);
+        assert_eq!(p.window(at(1500), true, (0, 5, 20)), Some(600_000));
+        assert_eq!(p.window(at(2000), true, (2, 0, 20)), Some(360_000));
+        assert_eq!(p.window(at(2400), true, (0, 12, 20)), None);
+        assert_eq!(p.window(at(2500), true, (0, 12, 20)), Some(200_000));
         assert_eq!(p.window(at(5400), true, (0, 0, 20)), None);
-        assert_eq!(p.window(at(5500), true, (0, 0, 20)), Some(900_000));
-        assert_eq!(p.window(at(6000), false, (30, 10, 10)), Some(1_500_000));
+        assert_eq!(p.window(at(5500), true, (0, 0, 20)), Some(360_000));
+        assert_eq!(p.window(at(6000), false, (30, 10, 10)), Some(900_000));
         assert_eq!(p.window(at(6500), false, (30, 10, 10)), None);
     }
 }

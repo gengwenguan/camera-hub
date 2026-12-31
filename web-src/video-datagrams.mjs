@@ -4,7 +4,7 @@ const MAX_FRAME = 256 * 1024;
 const MAX_FRAMES = 6;
 const REPAIR_MAX_FRAMES = 16;
 const REASSEMBLY_MS = 100;
-const REPAIR_REASSEMBLY_MS = 200;
+const REPAIR_REASSEMBLY_MS = 350;
 
 // A packed frame is the same AU envelope the stream path feeds to WebCodecs.
 // Bound both sequence distance and residence time to avoid waiting for old media.

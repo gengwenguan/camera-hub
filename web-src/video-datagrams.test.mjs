@@ -76,12 +76,12 @@ test("a late first fragment does not extend the deadline started by a later fram
   assert.deepEqual(f.events.slice(-2), [{id: 4, key: true}, {id: 5, key: false}]);
 });
 
-test("repair assembles a delta completed just before the 200 ms gap deadline", async (t) => {
+test("repair assembles a delta completed just before the 350 ms gap deadline", async (t) => {
   const f = fixture(t, {repair: true});
   await f.send(1, {key: true});
   await f.send(2, {count: 2});
   await f.send(3);
-  await f.advance(199);
+  await f.advance(349);
   assert.deepEqual(f.events, [{id: 1, key: true}]);
   await f.send(2, {count: 2, index: 1});
   assert.deepEqual(f.events, [{id: 1, key: true}, {id: 2, key: false}, {id: 3, key: false}]);
@@ -101,7 +101,7 @@ test("a short burst of future frames does not cancel an unexpired repair", async
   assert.deepEqual(f.events, Array.from({length: 10}, (_, i) => ({id: i + 1, key: i === 0})));
 });
 
-test("more buffered frames never extend the 200 ms repair deadline", async (t) => {
+test("more buffered frames never extend the 350 ms repair deadline", async (t) => {
   const f = fixture(t, {repair: true});
   await f.send(1, {key: true});
   await f.send(2, {count: 2});
@@ -109,7 +109,7 @@ test("more buffered frames never extend the 200 ms repair deadline", async (t) =
     await f.advance(15);
     await f.send(id);
   }
-  await f.advance(49);
+  await f.advance(199);
   assert.deepEqual(f.events, [{id: 1, key: true}]);
   await f.advance(1);
   assert.ok(f.events.some(event => event.requestKey === true));
@@ -132,10 +132,10 @@ test("frame-count overflow remains bounded and a new key restores decoding", asy
   assert.deepEqual(f.events.slice(-2), [{id: 19, key: true}, {id: 20, key: false}]);
 });
 
-test("repair stops waiting for an incomplete IDR at 200 ms even after a duplicate", async (t) => {
+test("repair stops waiting for an incomplete IDR at 350 ms even after a duplicate", async (t) => {
   const f = fixture(t, {repair: true});
   await f.send(1, {key: true, count: 2});
-  await f.advance(150);
+  await f.advance(300);
   await f.send(1, {key: true, count: 2});
   await f.advance(49);
   assert.deepEqual(f.events, []);
