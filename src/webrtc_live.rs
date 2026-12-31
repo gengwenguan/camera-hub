@@ -33,7 +33,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 pub struct WebRtcRelay {
     frames: Arc<FrameHub>,
     benchmark: Arc<BenchmarkRegistry>,
-    sessions: Mutex<BTreeMap<String, SessionSlot>>,
+    sessions: Arc<Mutex<BTreeMap<String, SessionSlot>>>,
 }
 
 struct SessionSlot {
@@ -51,7 +51,7 @@ impl WebRtcRelay {
         Self {
             frames,
             benchmark,
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -91,11 +91,13 @@ impl WebRtcRelay {
         if let Some(session) = previous.and_then(|slot| slot.session) {
             session.close().await;
         }
+        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<()>();
         let result = create_session(
             device_id,
             offer,
             subscription,
             benchmark_id.map(|id| (self.benchmark.clone(), id)),
+            cleanup_tx,
         )
         .await;
         let (session, sdp) = match result {
@@ -111,6 +113,27 @@ impl WebRtcRelay {
             .filter(|slot| slot.id == session_id)
         {
             slot.session = Some(session);
+            let sessions_ref = self.sessions.clone();
+            let cleanup_device = device_id.to_owned();
+            let cleanup_id = session_id.clone();
+            tokio::spawn(async move {
+                if cleanup_rx.await.is_ok() {
+                    let expired = {
+                        let mut guard = sessions_ref.lock().await;
+                        if guard
+                            .get(&cleanup_device)
+                            .is_some_and(|slot| slot.id == cleanup_id)
+                        {
+                            guard.remove(&cleanup_device).and_then(|slot| slot.session)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(expired) = expired {
+                        expired.close().await;
+                    }
+                }
+            });
         } else {
             drop(sessions);
             session.close().await;
@@ -157,6 +180,7 @@ async fn create_session(
     offer_sdp: String,
     subscription: FrameSubscription,
     benchmark: Option<(Arc<BenchmarkRegistry>, String)>,
+    cleanup_tx: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(Session, String)> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(
@@ -233,8 +257,22 @@ async fn create_session(
         .await?;
 
     let id = device_id.to_owned();
+    let cleanup = std::sync::Mutex::new(Some(cleanup_tx));
     peer.on_peer_connection_state_change(Box::new(move |state| {
         info!(device_id = %id, ?state, "camera-hub WebRTC state changed");
+        if matches!(
+            state,
+            webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Failed
+                | webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed
+        ) {
+            if let Some(tx) = cleanup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+            }
+        }
         Box::pin(async {})
     }));
     peer.set_remote_description(RTCSessionDescription::offer(offer_sdp)?)

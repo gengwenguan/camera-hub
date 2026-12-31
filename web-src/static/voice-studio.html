@@ -3,9 +3,10 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta name="color-scheme" content="dark light">
     <title>Voice Studio</title>
-    <link rel="stylesheet" href="/voice-studio.css">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261231">
+    <link rel="stylesheet" href="/voice-studio.css?v=20261231-ui">
 </head>
 <body>
     <header class="topbar">
@@ -23,12 +24,28 @@
             <p>录入一段授权声音样本，然后输入短文本生成 WAV。会话和声音样本将在 24 小时后过期。</p>
         </section>
 
+        <div id="bootstrapError" class="banner-error" role="alert" hidden>
+            <p id="bootstrapErrorText">无法建立语音会话</p>
+            <button id="retrySession" type="button">重试连接</button>
+        </div>
+
+        <div id="enrolledBanner" class="enrolled-banner" hidden>
+            <div>
+                <strong>参考声音已录入</strong>
+                <span id="sessionExpiryHint"></span>
+            </div>
+            <div class="banner-actions">
+                <button id="reRecordButton" class="secondary" type="button">重新录制</button>
+                <button id="resetSessionButton" class="secondary" type="button">重置会话</button>
+            </div>
+        </div>
+
         <section class="tool-section" id="recordSection" hidden>
             <div class="section-heading">
                 <span class="step">01</span>
                 <div>
                     <h2>录入参考声音</h2>
-                    <p>在安静环境中，以自然语速完整朗读下方文稿。</p>
+                    <p>在安静环境中，以自然语速完整朗读下方文稿（建议 3–15 秒）。</p>
                 </div>
             </div>
             <blockquote id="referencePrompt">--</blockquote>
@@ -36,6 +53,11 @@
                 <input id="voiceConsent" type="checkbox">
                 <span>我确认这是本人声音，或已获得声音所有者明确授权。</span>
             </label>
+            <div id="recordMeterWrap" class="record-meter" hidden>
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="recordTimer">00:00 / 00:15</span>
+                <div class="meter-track"><div id="recordMeterBar" class="meter-bar"></div></div>
+            </div>
             <div class="actions">
                 <button id="startRecording" type="button">开始录音</button>
                 <button id="stopRecording" class="secondary" type="button" disabled>停止并录入</button>
@@ -60,6 +82,7 @@
                 </label>
                 <div class="actions">
                     <span id="textCount">0 / 120</span>
+                    <button id="cancelSynthesis" class="secondary" type="button" hidden>取消生成</button>
                     <button id="generateVoice" type="submit">生成语音</button>
                 </div>
             </form>
@@ -71,6 +94,6 @@
         </section>
     </main>
 
-    <script src="/voice-studio.js"></script>
+    <script src="/voice-studio.js?v=20261231-ui"></script>
 </body>
 </html>

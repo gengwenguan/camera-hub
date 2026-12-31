@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="canvas">#F4F7F7</color>
+    <color name="canvas">#F4F7FA</color>
     <color name="surface">#FFFFFF</color>
-    <color name="ink">#172F34</color>
-    <color name="muted">#52676C</color>
-    <color name="accent">#006C67</color>
-    <color name="soft_accent">#E1F1EC</color>
-    <color name="warning">#9A491C</color>
-    <color name="divider">#DDE5E5</color>
+    <color name="surface_alt">#EEF3F6</color>
+    <color name="ink">#111E28</color>
+    <color name="muted">#526472</color>
+    <color name="accent">#0F8A77</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="soft_accent">#E1F3EE</color>
+    <color name="warning">#B85D19</color>
+    <color name="soft_warning">#FDF0E2</color>
+    <color name="danger">#C43E3E</color>
+    <color name="soft_danger">#FCEAEA</color>
+    <color name="divider">#D7E1E8</color>
 </resources>

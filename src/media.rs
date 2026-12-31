@@ -250,7 +250,7 @@ impl MediaStore {
     }
 
     pub fn record_path(&self, device_id: &str, date: &str, name: &str) -> Result<PathBuf> {
-        if !valid_date(date) || !valid_record_file(name, date) {
+        if !valid_device_id(device_id) || !valid_date(date) || !valid_record_file(name, date) {
             bail!("invalid record path");
         }
         Ok(self
@@ -377,6 +377,16 @@ fn recording_device_key_from_path(root: &Path, path: &Path) -> Option<(String, S
     } else {
         None
     }
+}
+
+fn valid_device_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn valid_date(value: &str) -> bool {
@@ -1143,5 +1153,36 @@ mod tests {
         assert!(active_list[0].active);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn record_path_rejects_traversal_device_id() {
+        let root = std::env::temp_dir().join("camera-hub-traversal-test");
+        let _ = fs::remove_dir_all(&root);
+        let settings = Arc::new(
+            HubSettingsStore::load(
+                root.join("hub-settings.json"),
+                crate::settings::HubSettings {
+                    ai_enabled: false,
+                    ai_interval_ms: 1000,
+                    ai_threshold: 0.3,
+                    ai_min_person_area_ratio: 0.02,
+                    ai_min_snapshot_seconds: 10,
+                    ai_snapshot_max_count: 500,
+                    ai_snapshot_quality: 95,
+                    segment_seconds: 600,
+                    max_bytes: 1024 * 1024,
+                    retain_days: 7,
+                    record_enabled: true,
+                    voice_studio_enabled: true,
+                },
+            )
+            .unwrap(),
+        );
+        let store = MediaStore::new(root.clone(), settings).unwrap();
+        assert!(store.record_path("..", "20261231", "20261231_120000.mp4").is_err());
+        assert!(store.record_path("a/b", "20261231", "20261231_120000.mp4").is_err());
+        assert!(store.record_path("front", "20261231", "20261231_120000.mp4").is_ok());
+        let _ = fs::remove_dir_all(root);
     }
 }

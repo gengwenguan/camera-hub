@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark light">
     <title>camera-hub</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20260811-5">
-    <link rel="stylesheet" href="/style.css?v=20261213-console">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261231">
+    <link rel="stylesheet" href="/style.css?v=20261231-ui">
 </head>
 <body class="console" data-theme="dark">
     <a class="skip-link" href="#mainContent">跳到页面内容</a>
@@ -302,6 +302,7 @@
                     </label>
                     <button class="button primary" id="startEvaluation" type="button">一键开始</button>
                     <button class="button ghost" id="stopEvaluation" type="button" disabled>同步停止</button>
+                    <button class="button ghost" id="evaluationCopySummary" type="button">复制评测摘要</button>
                 </div>
             </div>
             <div class="evaluation-summary">
@@ -1258,6 +1259,7 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
                         <label><span>控制端令牌</span><span class="device-certificate-field"><input id="remoteControllerToken" type="password" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControllerToken" aria-label="复制控制端令牌">复制</button></span></label>
                     </div>
                     <label><span>可直接打开的控制链接</span><span class="device-certificate-field"><input id="remoteControlUrl" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remoteControlUrl" aria-label="复制控制链接">复制</button></span></label>
+                    <label><span>手机端一键配对配置（粘贴至 App）</span><span class="device-certificate-field"><input id="remotePhonePairingBundle" readonly autocomplete="off"><button type="button" class="button" data-device-copy="remotePhonePairingBundle" aria-label="复制手机配对配置">复制</button></span></label>
                     <p><small>链接包含控制端令牌，接收者打开即可控制本房间，无需 Hub 管理员登录。请仅提供给需要控制这台手机的人。</small></p>
                     <button type="button" class="button" id="clearRemoteRoomCredentials">已保存，关闭</button>
                 </div>
@@ -1585,10 +1587,19 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
             <div class="day-timeline">
                 <div class="timeline-heading">
                     <div>
-                        <strong>全天录像时间轴</strong>
-                        <small>拖动或点击，直接定位到当天录像</small>
+                        <strong>录像时间轴</strong>
+                        <small>拖动或点击直接定位；缩放可精细选段</small>
                     </div>
-                    <output id="timelinePosition">--:--:--</output>
+                    <div class="timeline-actions">
+                        <div class="timeline-zoom-bar" role="group" aria-label="时间轴缩放">
+                            <button class="button ghost active" type="button" data-timeline-zoom="86400">24h</button>
+                            <button class="button ghost" type="button" data-timeline-zoom="21600">6h</button>
+                            <button class="button ghost" type="button" data-timeline-zoom="3600">1h</button>
+                        </div>
+                        <button class="button ghost" id="prevRecordButton" type="button" aria-label="上一段录像">上一段</button>
+                        <button class="button ghost" id="nextRecordButton" type="button" aria-label="下一段录像">下一段</button>
+                        <output id="timelinePosition">--:--:--</output>
+                    </div>
                 </div>
                 <div class="timeline-wrap">
                     <canvas id="recordTimeline" height="72" tabindex="0" role="slider"
@@ -1599,6 +1610,7 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
                 <div class="timeline-legend">
                     <span><i class="available"></i>有录像</span>
                     <span><i class="cursor"></i>播放位置</span>
+                    <span id="playbackMuteNotice" class="chip warning" hidden>倍速 &gt; 2× 已自动静音</span>
                 </div>
             </div>
             <div class="table-wrap">
@@ -1653,19 +1665,33 @@ device_id / service_id 是索引，domain 必须与 CSR SAN 一致。</pre></det
         </section>
     </main>
 
-    <div class="photo-lightbox" id="photoLightbox" hidden>
-        <button class="button ghost lightbox-close" id="closePhoto" type="button">关闭</button>
-        <img id="photoPreview" alt="AI 抓拍预览">
+    <dialog class="photo-lightbox" id="photoLightbox" aria-label="AI 抓拍预览">
+        <div class="photo-lightbox-top">
+            <span id="photoLightboxCaption" class="photo-lightbox-caption"></span>
+            <span id="photoLightboxCounter" class="photo-lightbox-counter"></span>
+            <button class="button ghost lightbox-close" id="closePhoto" type="button" aria-label="关闭预览">关闭 ×</button>
+        </div>
+        <div class="photo-lightbox-stage">
+            <button class="button ghost lightbox-nav" id="prevPhoto" type="button" aria-label="上一张">‹</button>
+            <img id="photoPreview" alt="AI 抓拍预览">
+            <button class="button ghost lightbox-nav" id="nextPhoto" type="button" aria-label="下一张">›</button>
+        </div>
         <div class="photo-lightbox-actions">
             <a class="button ghost" id="downloadPhoto" href="#" download>下载原图</a>
             <button class="button danger" id="deletePhoto" type="button">删除此照片</button>
         </div>
-    </div>
+    </dialog>
+
+    <dialog class="confirm-dialog" id="confirmDialog" aria-labelledby="confirmDialogTitle">
+        <h3 id="confirmDialogTitle">确认操作</h3>
+        <p id="confirmDialogMessage"></p>
+        <div class="confirm-dialog-actions">
+            <button class="button ghost" id="confirmDialogCancel" type="button">取消</button>
+            <button class="button primary" id="confirmDialogOk" type="button">确认</button>
+        </div>
+    </dialog>
 
     <div class="toast" id="toast" role="status"></div>
-    <script type="module" src="/generated/flv-player.js?v=20260813-2"></script>
-    <script type="module" src="/generated/moq-player.js?v=20260813-2"></script>
-    <script type="module" src="/generated/evaluation.js?v=20260813-2"></script>
-    <script src="/app.js?v=20261213-console" defer></script>
+    <script src="/app.js?v=20261231-ui" defer></script>
 </body>
 </html>

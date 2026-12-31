@@ -21,10 +21,19 @@ const SECRET_KEYS: &[&str] = &[
     "password",
     "api_key",
     "secret",
+    "secret_id",
+    "secret_key",
+    "integration_token",
+    "device_link_tokens",
+    "moq_auth_token",
+    "relay_token",
+    "view_token",
     "device_token",
     "controller_token",
     "access_key_secret",
 ];
+
+const NON_SECRET_KEYS: &[&str] = &["public_key", "key_path", "key_id", "primary_key"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfigBackupBundle {
@@ -61,7 +70,14 @@ fn managed_files(config: &Config) -> Vec<(&'static str, PathBuf)> {
 
 fn is_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    if NON_SECRET_KEYS.iter().any(|safe| lower == *safe) {
+        return false;
+    }
     SECRET_KEYS.iter().any(|secret| lower == *secret)
+        || lower.ends_with("_secret")
+        || lower.ends_with("_token")
+        || lower.ends_with("_password")
+        || lower.ends_with("_key")
 }
 
 fn redact_value(value: &mut Value) {
@@ -237,5 +253,25 @@ mod tests {
 
         let _ = fs::remove_dir_all(src);
         let _ = fs::remove_dir_all(dst);
+    }
+
+    #[test]
+    fn redacts_ddns_and_aircon_secrets() {
+        let mut ddns = json!({
+            "secret_id": "AKID-real",
+            "secret_key": "SK-real",
+            "domain": "example.com"
+        });
+        let mut aircon = json!({
+            "integration_token": "aircon-tok-123",
+            "room": "living"
+        });
+        redact_value(&mut ddns);
+        redact_value(&mut aircon);
+        assert_eq!(ddns["secret_id"], REDACTED_PLACEHOLDER);
+        assert_eq!(ddns["secret_key"], REDACTED_PLACEHOLDER);
+        assert_eq!(ddns["domain"], "example.com");
+        assert_eq!(aircon["integration_token"], REDACTED_PLACEHOLDER);
+        assert_eq!(aircon["room"], "living");
     }
 }

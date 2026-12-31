@@ -4,10 +4,11 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="referrer" content="no-referrer">
-    <meta name="theme-color" content="#0c1013">
+    <meta name="theme-color" content="#0b1118">
     <title>手机远控 · Hub 中继</title>
-    <link rel="stylesheet" href="/phone-control.css">
-    <script type="module" src="/phone-control.js"></script>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261231">
+    <link rel="stylesheet" href="/phone-control.css?v=20261231-ui">
+    <script type="module" src="/phone-control.js?v=20261231-ui"></script>
 </head>
 <body>
 <header class="topbar">
@@ -15,19 +16,31 @@
         <span class="status-dot" aria-hidden="true"></span>
         <strong>手机远控</strong><span id="connectionText">未连接</span>
         <span id="modeSummary" class="mode-summary">中继 · 视频</span>
+        <span class="chevron" aria-hidden="true">▾</span>
     </button>
+    <div class="topbar-quick">
+        <button id="quickRefresh" class="quick-chip" type="button" hidden disabled aria-label="刷新截图">刷新</button>
+        <button id="quickSound" class="quick-chip" type="button" disabled aria-pressed="false" aria-label="开启或静音声音">静音</button>
+    </div>
 </header>
 <main class="workspace">
     <section class="viewer" aria-label="远程手机">
         <div id="screenStage" class="screen-stage">
             <div id="screenShell" class="screen-shell">
                 <canvas id="screen" width="1" height="1" hidden aria-label="远程手机画面，点击可操作"></canvas>
-                <div class="live-metrics" id="liveMetrics" hidden aria-label="画面性能">
+                <div id="gestureLayer" class="gesture-layer" aria-hidden="true"></div>
+                <div class="live-metrics" id="liveMetrics" hidden aria-label="画面性能" title="点击收起/展开性能指标">
                     <span><small>端到端延时</small><b id="liveLatency">—</b></span>
                     <span><small>实际帧率</small><b id="liveFrameRate">—</b></span>
                     <span><small>接收码率</small><b id="liveBitrate">—</b></span>
                 </div>
-                <p id="empty" class="screen-empty">等待手机画面</p>
+                <div id="emptyBox" class="screen-empty-box">
+                    <p id="empty" class="screen-empty">等待手机画面</p>
+                    <div id="emptyActions" class="empty-actions" hidden>
+                        <button id="emptyReconnect" class="secondary-button primary-fill" type="button">重新连接</button>
+                        <button id="emptySnapshot" class="secondary-button" type="button">切换截图</button>
+                    </div>
+                </div>
             </div>
         </div>
         <div class="viewer-feedback">
@@ -65,13 +78,17 @@
         <section id="settingsPanel" role="tabpanel" aria-labelledby="settingsTab">
             <form id="connectForm" autocomplete="off">
                 <label>房间 ID<input id="room" maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}" required></label>
-                <label>控制端令牌<input id="token" type="password" autocomplete="off" pattern="[A-Fa-f0-9]{64}" required></label>
+                <label>控制端令牌<span class="pw-row"><input id="token" type="password" autocomplete="off" pattern="[A-Fa-f0-9]{64}" placeholder="64 位令牌，或直接粘贴完整控制链接" required><button id="toggleToken" class="secondary-button" type="button" aria-label="显示令牌">显示</button></span></label>
                 <button id="connect" class="secondary-button" type="submit">连接</button>
             </form>
-            <p class="hint" id="credentialHint">填写控制端令牌，或打开手机提供的完整控制链接。</p>
+            <p class="hint" id="credentialHint">填写控制端令牌，或直接粘贴手机提供的完整控制链接自动识别。</p>
             <label class="setting-row" for="mode"><span>画面模式</span><select id="mode"><option value="video">视频</option><option value="snapshot">截图</option></select></label>
-            <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="auto">自动（优先 MoQ Datagram）</option><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
-            <p class="hint">自动档在支持时优先使用 MoQ Datagram。主画面未能及时显示或播放失败时切换 HTTPS；也可手动选择传输。</p>
+            <label class="setting-row" for="showMetricsHud"><span>显示性能浮层</span><input id="showMetricsHud" type="checkbox" checked></label>
+            <details class="advanced-transport">
+                <summary>高级传输选项</summary>
+                <label class="setting-row" for="mediaTransport"><span>音视频传输</span><select id="mediaTransport"><option value="auto">自动（优先 MoQ Datagram）</option><option value="https">HTTPS</option><option value="moq" disabled>MoQ 可靠流（实验）</option><option value="datagram" disabled>MoQ Datagram（实验）</option></select></label>
+                <p class="hint">自动档在支持时优先使用 MoQ Datagram。主画面未能及时显示或播放失败时切换 HTTPS；也可手动选择传输。</p>
+            </details>
             <label class="setting-row" for="videoSource" hidden><span>视频来源</span><select id="videoSource"></select></label>
             <label class="setting-row" for="audioSource" hidden><span>音频来源</span><select id="audioSource"></select></label>
             <div class="setting-row"><span>播放声音</span><button id="sound" class="secondary-button" type="button" disabled aria-pressed="false">开启声音</button></div>

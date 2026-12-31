@@ -619,6 +619,30 @@ async fn device_link(
     websocket: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     validate_device_id(&device_id)?;
+    let local_prefixes = if auth.has_device_tokens() {
+        Vec::new()
+    } else {
+        auth::local_global_v6_prefixes()
+    };
+    if !auth.can_authorize_device_link(&headers, &device_id, &query.token, remote.ip(), &local_prefixes) {
+        return Err(ApiError::status(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized device link",
+        ));
+    }
+    if !state.has_device(&device_id).await && state.device_count().await >= 16 {
+        return Err(ApiError::status(
+            StatusCode::TOO_MANY_REQUESTS,
+            "device limit reached",
+        ));
+    }
+    if !auth.has_device_tokens() && !auth.authorized(&headers) {
+        tracing::debug!(
+            device_id,
+            %remote,
+            "device link admitted via trusted LAN/prefix policy; configure CAMERA_HUB_DEVICE_LINK_TOKENS for explicit auth"
+        );
+    }
     let photos_allowed = auth.can_read_device_photos(&headers, &device_id, &query.token);
     Ok(websocket
         .max_message_size(2 * 1024 * 1024)
@@ -639,6 +663,7 @@ async fn serve_device_link(
     let mut certificate_commands = state.certificates.links.register(&device_id, generation);
     state.frames.reset_clock_sync(&device_id);
     let mut photo_cursor = String::new();
+    let mut last_snapshot_seq = state.ai.snapshot_seq();
     let mut photo_interval = tokio::time::interval(Duration::from_secs(1));
     let mut clock_interval = tokio::time::interval(Duration::from_secs(2));
     clock_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -693,6 +718,11 @@ async fn serve_device_link(
                 }
             }
             _ = photo_interval.tick(), if photos_allowed => {
+                let current_seq = state.ai.snapshot_seq();
+                if !photo_cursor.is_empty() && current_seq == last_snapshot_seq {
+                    continue;
+                }
+                last_snapshot_seq = current_seq;
                 let root = state.config.data_dir.join(&device_id).join("snapshot");
                 let after = photo_cursor.clone();
                 let name = tokio::task::spawn_blocking(move || next_snapshot_name(&root, &after))
@@ -2132,14 +2162,28 @@ fn validate_device_id(device_id: &str) -> Result<(), ApiError> {
 }
 
 fn next_snapshot_name(root: &std::path::Path, after: &str) -> Option<String> {
+    let min_day = after.get(..8).filter(|day| day.bytes().all(|b| b.is_ascii_digit()));
     let mut names = fs::read_dir(root)
         .ok()?
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                return false;
+            }
+            if let Some(min_day) = min_day {
+                let name = entry.file_name();
+                let day = name.to_string_lossy();
+                if day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit()) && day.as_ref() < min_day {
+                    return false;
+                }
+            }
+            true
+        })
         .flat_map(|entry| fs::read_dir(entry.path()).into_iter().flatten().flatten())
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            (entry.path().is_file() && valid_snapshot_name(&name)).then_some(name)
+            (entry.file_type().is_ok_and(|ft| ft.is_file()) && valid_snapshot_name(&name))
+                .then_some(name)
         })
         .collect::<Vec<_>>();
     names.sort();

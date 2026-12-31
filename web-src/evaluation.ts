@@ -29,9 +29,16 @@ interface BenchmarkStatus {
   frames: FrameClock[];
 }
 
+function parseMoqPort(bind?: string): string {
+  if (!bind) return "443";
+  const match = /:(\d+)$/.exec(bind.trim());
+  return match ? match[1] : "443";
+}
+
 interface MoqConfig {
   enabled: boolean;
   running: boolean;
+  bind?: string;
   fingerprints: string[];
   auth_token?: string;
   last_error?: string;
@@ -67,6 +74,7 @@ const ui = {
   device: element<HTMLSelectElement>("evaluationDeviceSelect"),
   start: element<HTMLButtonElement>("startEvaluation"),
   stop: element<HTMLButtonElement>("stopEvaluation"),
+  copySummary: document.getElementById("evaluationCopySummary") as HTMLButtonElement | null,
   status: element<HTMLElement>("evaluationStatus"),
   clock: element<HTMLElement>("evaluationClockStatus"),
   mseVideo: element<HTMLVideoElement>("evaluationMseVideo"),
@@ -536,7 +544,7 @@ class MoqRunner implements Runner {
     player.start(
       this.container,
       {
-        url: "https://" + host + ":443/?token=" + encodeURIComponent(this.config.auth_token || ""),
+        url: "https://" + host + ":" + parseMoqPort(this.config.bind) + "/?token=" + encodeURIComponent(this.config.auth_token || ""),
         name: this.deviceId + ".msf",
         fingerprints: Array.isArray(this.config.fingerprints) ? this.config.fingerprints : [],
         latencyMinMs: 200,
@@ -588,6 +596,11 @@ class Evaluation {
   async refreshDevices(): Promise<void> {
     try {
       const response = await fetch("/api/v1/devices", { cache: "no-store" });
+      if (response.status === 401) {
+        try { sessionStorage.setItem("camera_hub_return_hash", location.hash); } catch (_) {}
+        location.replace("/login");
+        return;
+      }
       if (!response.ok) throw new Error("HTTP " + response.status);
       const body = await response.json();
       const devices = Array.isArray(body.devices) ? body.devices : [];
@@ -611,7 +624,7 @@ class Evaluation {
 
   async start(): Promise<void> {
     const requestedPerf = performance.now();
-    void this.stop();
+    await this.stop();
     const generation = ++this.generation;
     this.deviceId = ui.device.value;
     if (!this.deviceId) {
@@ -826,6 +839,18 @@ class Evaluation {
 const evaluation = new Evaluation();
 ui.start.addEventListener("click", () => void evaluation.start());
 ui.stop.addEventListener("click", () => void evaluation.stop());
+ui.copySummary?.addEventListener("click", async () => {
+  const rows = Array.from(document.querySelectorAll(".evaluation-table tbody tr"))
+    .map((tr) => Array.from(tr.children).map((td) => td.textContent?.trim() || "").join(" | "))
+    .filter(Boolean);
+  const text = `设备: ${ui.device.value || "--"}\n状态: ${ui.status.textContent || ""}\n${rows.join("\n")}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    ui.status.textContent = "已复制评测摘要";
+  } catch (_) {
+    ui.status.textContent = "复制失败，请手动选中表格";
+  }
+});
 window.addEventListener("pagehide", () => void evaluation.stop());
 
 window.CameraHubEvaluation = {
@@ -833,5 +858,3 @@ window.CameraHubEvaluation = {
   stop: () => evaluation.stop(),
   refreshDevices: () => evaluation.refreshDevices(),
 };
-
-void evaluation.refreshDevices();

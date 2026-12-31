@@ -469,7 +469,7 @@ function stopAudio(s) {
     $("audioTransportStatus").textContent = "—";
     if (current(s) && s.capabilities) updateMediaSources(s);
 }
-function disconnect(text = "已断开。") {
+function disconnect(text = "已断开。", clearTokens = true) {
     cancelPointer();
     feedback("");
     const s = session;
@@ -487,13 +487,22 @@ function disconnect(text = "已断开。") {
     $("connect").disabled = false;
     $("connectForm").hidden = shared;
     $("credentialHint").hidden = shared;
-    $("reconnect").hidden = !shared;
-    $("reconnect").disabled = !validAccess(access);
+    const canRetry = validAccess(access) || (/^[A-Za-z0-9_\-]{1,64}$/.test($("room").value.trim()) && /^[A-Fa-f0-9]{64}$/.test($("token").value.trim()));
+    $("reconnect").hidden = !canRetry;
+    $("reconnect").disabled = !canRetry;
+    $("emptyActions").hidden = !canRetry;
+    $("emptyReconnect").disabled = !canRetry;
     $("room").disabled = false;
     $("token").disabled = false;
-    $("token").value = "";
+    if (clearTokens) $("token").value = "";
     $("copyAiAccess").disabled = !(shared && validAccess(access));
-    for (const id of ["refresh", "disconnect", "sound"]) $(id).disabled = true;
+    for (const id of ["refresh", "disconnect", "sound", "quickSound", "quickRefresh"]) {
+        const el = $(id);
+        if (el) el.disabled = true;
+    }
+    $("quickSound")?.setAttribute("aria-pressed", "false");
+    if ($("quickSound")) $("quickSound").textContent = "静音";
+    if ($("quickRefresh")) $("quickRefresh").hidden = true;
     for (const kind of ["video", "audio"]) $(`${kind}Source`).parentElement.hidden = true;
     setStatus(text);
     $("audioStatus").textContent = "";
@@ -844,6 +853,7 @@ canvas.addEventListener("pointerup", e => {
         void sendAction(s, "swipe", { ...reference, from, to: from,
             durationMs: Math.round(Math.min(5000, elapsed)) }, "长按");
     } else if (s.capabilities.tapSupported !== false) {
+        spawnGestureRipple(e.clientX, e.clientY);
         void sendAction(s, "tap", { ...reference, point: to }, "点击");
     }
 });
@@ -977,12 +987,84 @@ addEventListener("blur", cancelPointer);
 visualViewport?.addEventListener("resize", updateViewport);
 viewportOrientation.addEventListener("change", updateViewport);
 new ResizeObserver(fitScreen).observe($("screenStage"));
-setInterval(renderMetrics, 500);
+setInterval(() => { if (session && !document.hidden) renderMetrics(); }, 500);
 updateViewport();
-addEventListener("pagehide", () => disconnect());
+addEventListener("pagehide", () => disconnect("连接已断开。", true));
 // Opening another token link in this tab is a same-document navigation.
 // Reload to release the old session and authenticate the new link.
 addEventListener("hashchange", () => location.reload());
-document.addEventListener("visibilitychange", () => { if (document.hidden && session) disconnect("页面已进入后台，连接已释放；回来后请重新连接。"); });
+let bgDisconnectTimer = 0;
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden && session) {
+        clearTimeout(bgDisconnectTimer);
+        bgDisconnectTimer = setTimeout(() => {
+            if (document.hidden && session) {
+                disconnect("页面已进入后台，连接已释放；点击重新连接即可恢复。", false);
+            }
+        }, 15_000);
+    } else if (!document.hidden) {
+        clearTimeout(bgDisconnectTimer);
+    }
+});
+function spawnGestureRipple(clientX, clientY) {
+    const layer = $("gestureLayer");
+    const shell = $("screenShell");
+    if (!layer || !shell) return;
+    const rect = shell.getBoundingClientRect();
+    const el = document.createElement("span");
+    el.className = "gesture-ripple";
+    el.style.left = `${clientX - rect.left}px`;
+    el.style.top = `${clientY - rect.top}px`;
+    layer.appendChild(el);
+    setTimeout(() => el.remove(), 460);
+}
+$("toggleToken")?.addEventListener("click", () => {
+    const input = $("token");
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    $("toggleToken").textContent = show ? "隐藏" : "显示";
+});
+$("token")?.addEventListener("paste", (event) => {
+    const text = event.clipboardData?.getData("text")?.trim() || "";
+    if (!text.includes("room=") && !text.includes("token=")) return;
+    try {
+        const parsed = new URL(text, location.origin);
+        const room = parsed.searchParams.get("room") || "";
+        const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+        const token = hashParams.get("token") || parsed.searchParams.get("token") || "";
+        if (room && token) {
+            event.preventDefault();
+            $("room").value = room;
+            $("token").value = token;
+            feedback("已从链接自动识别房间与令牌");
+        }
+    } catch (_) {}
+});
+$("quickSound")?.addEventListener("click", () => $("sound")?.click());
+$("quickRefresh")?.addEventListener("click", () => $("refresh")?.click());
+$("emptyReconnect")?.addEventListener("click", () => {
+    if (validAccess(access)) void connect(access);
+    else {
+        const room = $("room").value.trim();
+        const token = $("token").value.trim();
+        if (/^[A-Za-z0-9_\-]{1,64}$/.test(room) && /^[A-Fa-f0-9]{64}$/.test(token)) {
+            void connect({ room, token });
+        } else {
+            openPanel("settings", $("openPanel"));
+        }
+    }
+});
+$("emptySnapshot")?.addEventListener("click", () => {
+    $("mode").value = "snapshot";
+    $("mode").dispatchEvent(new Event("change"));
+    if (!session) $("emptyReconnect")?.click();
+});
+$("showMetricsHud")?.addEventListener("change", () => {
+    const show = $("showMetricsHud").checked;
+    if (session?.picture) $("liveMetrics").hidden = !show;
+});
+$("liveMetrics")?.addEventListener("click", () => {
+    $("liveMetrics").classList.toggle("collapsed");
+});
 if (shared) void connect(access);
 else openPanel("settings", $("openPanel"));

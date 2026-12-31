@@ -300,6 +300,10 @@
         currentRecord: "",
         segmentSeconds: 600,
         timelinePreview: null,
+        timelineZoom: 86400,
+        lastRecordsSig: "",
+        lastPhotosSig: "",
+        formDirty: false,
         voiceConfig: null,
         voiceDirty: false,
         voiceBusy: false,
@@ -495,9 +499,69 @@
         while (element.firstChild) element.removeChild(element.firstChild);
     };
 
+    const loadedModules = new Map();
+    function loadScriptModule(src) {
+        if (loadedModules.has(src)) return loadedModules.get(src);
+        const promise = new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.type = "module";
+            script.src = src;
+            script.onload = () => resolve();
+            script.onerror = () => {
+                loadedModules.delete(src);
+                reject(new Error(`无法加载组件 ${src}`));
+            };
+            document.head.appendChild(script);
+        });
+        loadedModules.set(src, promise);
+        return promise;
+    }
+
+    function parseMoqPort(bind) {
+        const match = /:(\d+)$/.exec(String(bind || "").trim());
+        return match ? match[1] : "443";
+    }
+
+    function askConfirm(title, message, danger = false) {
+        const dialog = $("confirmDialog");
+        if (!dialog || typeof dialog.showModal !== "function") {
+            return Promise.resolve(window.confirm(message));
+        }
+        $("confirmDialogTitle").textContent = title;
+        $("confirmDialogMessage").textContent = message;
+        const okBtn = $("confirmDialogOk");
+        const cancelBtn = $("confirmDialogCancel");
+        okBtn.className = danger ? "button danger" : "button primary";
+        okBtn.textContent = danger ? "确认执行" : "确认";
+        return new Promise((resolve) => {
+            const finish = (accepted) => {
+                okBtn.removeEventListener("click", onOk);
+                cancelBtn.removeEventListener("click", onCancel);
+                dialog.removeEventListener("cancel", onCancel);
+                if (dialog.open) dialog.close();
+                resolve(accepted);
+            };
+            const onOk = () => finish(true);
+            const onCancel = () => finish(false);
+            okBtn.addEventListener("click", onOk);
+            cancelBtn.addEventListener("click", onCancel);
+            dialog.addEventListener("cancel", onCancel);
+            dialog.showModal();
+        });
+    }
+
     async function api(path, options = {}) {
-        const response = await fetch(path, { cache: "no-store", ...options });
+        const headers = new Headers(options.headers || undefined);
+        if (typeof options.body === "string" && !headers.has("Content-Type")) {
+            headers.set("Content-Type", "application/json");
+        }
+        const response = await fetch(path, { cache: "no-store", ...options, headers });
         if (response.status === 401) {
+            try {
+                if (location.hash && location.hash.startsWith("#")) {
+                    sessionStorage.setItem("camera_hub_return_hash", location.hash);
+                }
+            } catch (_) {}
             location.replace("/login");
             throw new Error("authentication required");
         }
@@ -552,8 +616,9 @@
             renderDeviceSelect();
             renderSettings(settings, ai);
             if (state.view === "overview" || state.view === "resources") loadWorkbench();
-            await loadDays();
-            if (state.view === "photos") await loadPhotos();
+            if (state.view === "resources") loadHubEvents();
+            if (state.view === "playback" || !state.days.length) await loadDays(silent);
+            if (state.view === "photos") await loadPhotos(silent);
             ui.updated.textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
             setConnection("online", "服务已连接");
             if (!silent) showToast("状态已刷新");
@@ -640,8 +705,9 @@
             }
             ui.hubEventList.innerHTML = items.map((item) => {
                 const qqTag = item.alerted_qq ? " · 已推送 QQ" : "";
+                const sevClass = item.severity === "error" ? "error" : item.severity === "warn" ? "warn" : "info";
                 const sev = item.severity === "error" ? "异常" : item.severity === "warn" ? "告警" : "提示";
-                return `<div class="service-row"><strong>[${esc(sev)}] ${esc(item.source)}</strong><span>${esc(item.message)}</span><small>${esc(item.time)}${esc(qqTag)}</small></div>`;
+                return `<div class="event-row"><span class="event-sev ${sevClass}">${esc(sev)}</span><div class="event-body"><strong>${esc(item.source)}</strong><span>${esc(item.message)}</span></div><span class="event-meta">${esc(item.time)}${esc(qqTag)}</span></div>`;
             }).join("");
         } catch (error) {
             ui.hubEventList.innerHTML = `<div class="empty">事件加载失败：${esc(error.message || error)}</div>`;
@@ -1602,7 +1668,12 @@
 
     async function installVoiceAsset(assetId) {
         if (state.voiceAssetsBusy || state.voiceAssetsInstalling) return;
-        const key = assetId === "voice-tts" ? "voice_tts" : "voice_kws";
+        const keyMap = {
+            "voice-tts": "voice_tts",
+            "voice-kws": "voice_kws",
+            "voice-asr": "voice_asr",
+        };
+        const key = keyMap[assetId] || assetId.replace(/-/g, "_");
         const asset = state.voiceAssets && state.voiceAssets[key] || {};
         const verb = asset.installed ? "重新安装" : "安装";
         const message =
@@ -2740,6 +2811,7 @@
         $("remoteDeviceToken").value = "";
         $("remoteControllerToken").value = "";
         $("remoteControlUrl").value = "";
+        if ($("remotePhonePairingBundle")) $("remotePhonePairingBundle").value = "";
         $("remoteRoomCreated").textContent = "";
         $("remoteRoomCredentials").hidden = true;
         $("createRemoteRoom").disabled = false;
@@ -2764,6 +2836,16 @@
                 $("remoteDeviceToken").value = result.deviceToken;
                 $("remoteControllerToken").value = result.controllerToken;
                 $("remoteControlUrl").value = location.origin + remoteRoomLink(result.roomId, result.controllerToken);
+                if ($("remotePhonePairingBundle")) {
+                    $("remotePhonePairingBundle").value = JSON.stringify({
+                        type: "camera_hub_room",
+                        address: $("remoteDeviceUrl")?.value || location.origin,
+                        room: result.roomId,
+                        token: result.deviceToken,
+                        hubUrl: location.origin,
+                        controllerToken: result.controllerToken,
+                    });
+                }
                 $("remoteRoomCredentials").hidden = false;
             } else {
                 showToast("房间已创建。若未保存令牌，请删除该房间后重新创建。");
@@ -3311,16 +3393,16 @@
     let recordsRequest = 0;
     let photosRequest = 0;
 
-    async function loadDays() {
+    async function loadDays(silent = false) {
         const request = ++daysRequest;
         const deviceId = state.device;
-        clearChildren(ui.dateSelect);
         if (!state.device) {
+            clearChildren(ui.dateSelect);
             state.days = [];
             state.date = "";
             ui.dateSelect.add(new Option("暂无录像", ""));
             ui.dateSelect.disabled = true;
-            renderRecords([]);
+            renderRecords([], silent);
             return;
         }
         try {
@@ -3332,10 +3414,11 @@
             if (!state.days.some((item) => item.date === state.date)) {
                 state.date = state.days[0] ? state.days[0].date : "";
             }
+            clearChildren(ui.dateSelect);
             if (!state.days.length) {
                 ui.dateSelect.add(new Option("暂无录像", ""));
                 ui.dateSelect.disabled = true;
-                renderRecords([]);
+                renderRecords([], silent);
                 return;
             }
             state.days.forEach((day) => {
@@ -3345,37 +3428,43 @@
             });
             ui.dateSelect.value = state.date;
             ui.dateSelect.disabled = false;
-            await loadRecords();
+            await loadRecords(silent);
         } catch (error) {
             if (request !== daysRequest || deviceId !== state.device) return;
             handleError(error);
         }
     }
 
-    async function loadRecords() {
+    async function loadRecords(silent = false) {
         const request = ++recordsRequest;
         const deviceId = state.device;
         const date = state.date;
         if (!state.device || !state.date) {
-            renderRecords([]);
+            renderRecords([], silent);
             return;
         }
-        ui.summary.textContent = "正在读取远端录像目录…";
+        if (!silent) ui.summary.textContent = "正在读取远端录像目录…";
         try {
             const body = await api(
                 `/api/v1/devices/${encodeURIComponent(deviceId)}` +
                 `/records/${encodeURIComponent(date)}`,
             );
             if (request !== recordsRequest || deviceId !== state.device || date !== state.date) return;
-            renderRecords(Array.isArray(body.records) ? body.records : []);
+            renderRecords(Array.isArray(body.records) ? body.records : [], silent);
         } catch (error) {
             if (request !== recordsRequest || deviceId !== state.device || date !== state.date) return;
             handleError(error);
         }
     }
 
-    function renderRecords(records) {
+    function renderRecords(records, silent = false) {
+        const activeDuration = playbackSource && Number.isFinite(playbackSource.duration) && state.currentRecord
+            ? playbackSource.duration : null;
         state.records = buildTimelineRecords(records);
+        if (activeDuration != null) {
+            const playing = state.records.find((record) => record.name === state.currentRecord);
+            if (playing) playing.duration = activeDuration;
+        }
         const day = state.days.find((item) => item.date === state.date);
         if (!state.device) {
             ui.summary.textContent = "请选择设备查看远端录像。";
@@ -3386,6 +3475,12 @@
                 `${state.device} · ${formatDate(state.date)} · ${records.length} 个文件 · ` +
                 formatBytes(day ? day.bytes : 0);
         }
+        const sig = `${state.device}|${state.date}|` + records.map((r) => `${r.name}:${r.size}:${r.active ? 1 : 0}:${r.modified_epoch}`).join(",");
+        if (silent && sig === state.lastRecordsSig) {
+            drawTimeline();
+            return;
+        }
+        state.lastRecordsSig = sig;
         if (!records.length) {
             ui.records.innerHTML =
                 '<tr><td colspan="6" class="empty-cell">该日期暂无录像文件</td></tr>';
@@ -3433,16 +3528,18 @@
         return `/photos/${encodeURIComponent(state.device)}/${encodeURIComponent(name)}`;
     }
 
-    async function loadPhotos() {
+    async function loadPhotos(silent = false) {
         const request = ++photosRequest;
         const deviceId = state.device;
         if (!state.device) {
             state.photos = [];
-            renderPhotos();
+            renderPhotos(silent);
             return;
         }
-        ui.refreshPhotos.disabled = true;
-        ui.photoSummary.textContent = "正在读取节点 AI 抓拍…";
+        if (!silent) {
+            ui.refreshPhotos.disabled = true;
+            ui.photoSummary.textContent = "正在读取节点 AI 抓拍…";
+        }
         try {
             const body = await api(
                 `/api/v1/devices/${encodeURIComponent(deviceId)}/photos`,
@@ -3453,19 +3550,25 @@
             for (const name of state.photoSelection) {
                 if (!available.has(name)) state.photoSelection.delete(name);
             }
-            renderPhotos();
+            renderPhotos(silent);
         } catch (error) {
             if (request !== photosRequest || deviceId !== state.device) return;
             state.photos = [];
-            renderPhotos();
+            renderPhotos(silent);
             handleError(error);
         } finally {
             if (request === photosRequest && deviceId === state.device) ui.refreshPhotos.disabled = false;
         }
     }
 
-    function renderPhotos() {
+    function renderPhotos(silent = false) {
         ui.photoEmpty.hidden = state.photos.length > 0;
+        const sig = `${state.device}|` + state.photos.map((p) => `${p.name}:${p.size}:${state.photoSelection.has(p.name) ? 1 : 0}`).join(",");
+        if (silent && sig === state.lastPhotosSig) {
+            updatePhotoSelectionControls();
+            return;
+        }
+        state.lastPhotosSig = sig;
         ui.photoGrid.innerHTML = state.photos.map((photo) => {
             const url = photoUrl(photo.name);
             const selected = state.photoSelection.has(photo.name);
@@ -3533,16 +3636,41 @@
     function openPhoto(name) {
         if (!name) return;
         const url = photoUrl(name);
+        const index = state.photos.findIndex((p) => p.name === name);
         ui.photoPreview.src = url;
         ui.photoPreview.alt = name;
         ui.downloadPhoto.href = url;
         ui.downloadPhoto.download = name;
         state.currentPhoto = name;
         ui.deletePhoto.disabled = false;
-        ui.photoLightbox.hidden = false;
+        const caption = $("photoLightboxCaption");
+        const counter = $("photoLightboxCounter");
+        const prevBtn = $("prevPhoto");
+        const nextBtn = $("nextPhoto");
+        if (caption) caption.textContent = formatPhotoName(name);
+        if (counter) counter.textContent = index >= 0 ? `${index + 1} / ${state.photos.length}` : "";
+        if (prevBtn) prevBtn.disabled = index <= 0;
+        if (nextBtn) nextBtn.disabled = index < 0 || index >= state.photos.length - 1;
+        if (typeof ui.photoLightbox.showModal === "function") {
+            if (!ui.photoLightbox.open) ui.photoLightbox.showModal();
+        } else {
+            ui.photoLightbox.hidden = false;
+        }
+    }
+
+    function navigatePhoto(delta) {
+        const index = state.photos.findIndex((p) => p.name === state.currentPhoto);
+        if (index < 0) return;
+        const nextIndex = index + delta;
+        if (nextIndex >= 0 && nextIndex < state.photos.length) {
+            openPhoto(state.photos[nextIndex].name);
+        }
     }
 
     function closePhoto() {
+        if (typeof ui.photoLightbox.close === "function" && ui.photoLightbox.open) {
+            ui.photoLightbox.close();
+        }
         ui.photoLightbox.hidden = true;
         ui.photoPreview.removeAttribute("src");
         state.currentPhoto = "";
@@ -3670,45 +3798,73 @@
         drawTimeline();
     }
 
+    function timelineWindow() {
+        const span = Math.max(3600, Math.min(86400, state.timelineZoom || 86400));
+        if (span >= 86400) return { start: 0, end: 86400, span: 86400 };
+        const center = timelineCursorSeconds() ?? (state.records[0] ? state.records[0].startSeconds : 43200);
+        const start = Math.max(0, Math.min(86400 - span, center - span / 2));
+        return { start, end: start + span, span };
+    }
+
     function drawTimeline() {
         const context = ui.timeline.getContext("2d");
         const width = ui.timeline.width;
         const height = ui.timeline.height;
         const ratio = window.devicePixelRatio || 1;
         if (!width || !height) return;
+        const styles = getComputedStyle(document.body);
+        const bgColor = styles.getPropertyValue("--field").trim() || styles.getPropertyValue("--bg").trim() || "#0d141d";
+        const accentColor = styles.getPropertyValue("--accent").trim() || "#38c9b0";
+        const accentStrong = styles.getPropertyValue("--accent-strong").trim() || "#23b099";
+        const mutedColor = styles.getPropertyValue("--muted").trim() || "#93a7be";
+        const lineColor = styles.getPropertyValue("--line").trim() || "rgba(148,175,205,0.2)";
+        const dangerColor = styles.getPropertyValue("--danger").trim() || "#f06a76";
+        const warnColor = styles.getPropertyValue("--warning").trim() || "#ebb252";
+        const win = timelineWindow();
         context.clearRect(0, 0, width, height);
-        context.fillStyle = "#080b1a";
+        context.fillStyle = bgColor;
         context.fillRect(0, 0, width, height);
-        context.font = `${10 * ratio}px ui-monospace, monospace`;
+        context.font = `${11 * ratio}px ui-monospace, monospace`;
         context.textBaseline = "top";
-        for (let hour = 0; hour <= 24; hour += 1) {
-            const x = Math.round(width * hour / 24);
-            const major = hour % 6 === 0;
-            context.strokeStyle = major
-                ? "rgba(162,173,255,.28)" : "rgba(162,173,255,.10)";
+        const step = win.span <= 3600 ? 600 : win.span <= 21600 ? 1800 : 3600;
+        const majorEvery = win.span <= 3600 ? 1800 : win.span <= 21600 ? 3600 : 21600;
+        const firstTick = Math.ceil(win.start / step) * step;
+        for (let sec = firstTick; sec <= win.end; sec += step) {
+            const x = Math.round(width * (sec - win.start) / win.span);
+            const major = sec % majorEvery === 0;
+            context.strokeStyle = lineColor;
+            context.globalAlpha = major ? 0.9 : 0.4;
             context.lineWidth = ratio;
             context.beginPath();
             context.moveTo(x, major ? 0 : 18 * ratio);
             context.lineTo(x, height);
             context.stroke();
-            if (major && hour < 24) {
-                context.fillStyle = "#7f88af";
-                context.fillText(`${String(hour).padStart(2, "0")}:00`, x + 4 * ratio, 5 * ratio);
+            context.globalAlpha = 1;
+            if (major && sec < win.end) {
+                const hh = String(Math.floor(sec / 3600) % 24).padStart(2, "0");
+                const mm = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+                context.fillStyle = mutedColor;
+                context.fillText(`${hh}:${mm}`, x + 4 * ratio, 5 * ratio);
             }
         }
         const top = 25 * ratio;
         const trackHeight = height - 34 * ratio;
         for (const record of state.records) {
-            const start = width * record.startSeconds / 86400;
-            const end = width * (record.startSeconds + record.duration) / 86400;
-            context.fillStyle = record.name === state.currentRecord
-                ? "#a2adff" : "#6175f5";
+            const rStart = record.startSeconds;
+            const rEnd = record.startSeconds + record.duration;
+            if (rEnd < win.start || rStart > win.end) continue;
+            const start = width * (Math.max(win.start, rStart) - win.start) / win.span;
+            const end = width * (Math.min(win.end, rEnd) - win.start) / win.span;
+            context.fillStyle = record.name === state.currentRecord ? accentColor : accentStrong;
+            context.globalAlpha = record.name === state.currentRecord ? 1 : 0.72;
             context.fillRect(start, top, Math.max(2 * ratio, end - start), trackHeight);
         }
+        context.globalAlpha = 1;
         const cursor = timelineCursorSeconds();
         if (cursor != null) {
-            const x = width * Math.max(0, Math.min(86399, cursor)) / 86400;
-            context.strokeStyle = state.timelinePreview != null ? "#fbbf24" : "#fb7185";
+            const clamped = Math.max(win.start, Math.min(win.end - 1, cursor));
+            const x = width * (clamped - win.start) / win.span;
+            context.strokeStyle = state.timelinePreview != null ? warnColor : dangerColor;
             context.lineWidth = 2 * ratio;
             context.beginPath();
             context.moveTo(x, 0);
@@ -3727,7 +3883,8 @@
     function timelineSecondsAt(clientX) {
         const bounds = ui.timeline.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width));
-        return Math.floor(ratio * 86399);
+        const win = timelineWindow();
+        return Math.floor(Math.min(86399, win.start + ratio * win.span));
     }
 
     function timelineRecordAt(seconds) {
@@ -3788,6 +3945,8 @@
         try { ui.player.defaultPlaybackRate = desiredPlaybackRate; } catch (_) {}
         try { ui.player.playbackRate = desiredPlaybackRate; } catch (_) {}
         ui.player.muted = desiredPlaybackRate > 2;
+        const muteNotice = $("playbackMuteNotice");
+        if (muteNotice) muteNotice.hidden = !(desiredPlaybackRate > 2);
     }
 
     function supportsMse() {
@@ -4282,7 +4441,8 @@
     async function startHubLive() {
         stopHubLive();
         const session = liveSession;
-        if (!state.device) {
+        const deviceId = state.device;
+        if (!deviceId) {
             setLiveStatus("暂无在线设备");
             return;
         }
@@ -4339,9 +4499,20 @@
     async function startHubFlv() {
         stopHubLive();
         const session = liveSession;
-        if (!state.device) {
+        const deviceId = state.device;
+        if (!deviceId) {
             setLiveStatus("暂无在线设备");
             return;
+        }
+        if (!window.CameraHubFlv) {
+            setLiveStatus("正在加载 HTTP-FLV 播放组件…");
+            try {
+                await loadScriptModule("/generated/flv-player.js?v=20261231-ui");
+            } catch (error) {
+                setLiveStatus(error.message || "HTTP-FLV 播放组件加载失败");
+                return;
+            }
+            if (session !== liveSession || deviceId !== state.device) return;
         }
         if (!window.CameraHubFlv) {
             setLiveStatus("HTTP-FLV 播放组件尚未加载");
@@ -4393,7 +4564,8 @@
     async function startHubWebRtc() {
         stopHubLive();
         const session = liveSession;
-        if (!state.device) {
+        const deviceId = state.device;
+        if (!deviceId) {
             setLiveStatus("暂无在线设备");
             return;
         }
@@ -4401,7 +4573,6 @@
             setLiveStatus("当前浏览器不支持 WebRTC");
             return;
         }
-        const deviceId = state.device;
         const sessionId = newWebRtcSessionId();
         liveWebRtcSession = { deviceId, sessionId };
         liveMode = "webrtc";
@@ -4487,6 +4658,16 @@
             return;
         }
         if (!window.CameraHubMoq) {
+            setLiveStatus("正在加载 MoQ 播放组件…");
+            try {
+                await loadScriptModule("/generated/moq-player.js?v=20261231-ui");
+            } catch (error) {
+                setLiveStatus(error.message || "MoQ 播放组件加载失败");
+                return;
+            }
+            if (session !== liveSession || deviceId !== state.device) return;
+        }
+        if (!window.CameraHubMoq) {
             setLiveStatus("MoQ 播放组件尚未加载");
             return;
         }
@@ -4510,7 +4691,7 @@
             window.CameraHubMoq.start(
                 ui.moqPlayer,
                 {
-                    url: `https://${host}:443/?token=${encodeURIComponent(moq.auth_token || "")}`,
+                    url: `https://${host}:${parseMoqPort(moq.bind)}/?token=${encodeURIComponent(moq.auth_token || "")}`,
                     name: `${deviceId}.msf`,
                     fingerprints: Array.isArray(moq.fingerprints) ? moq.fingerprints : [],
                     latencyMinMs: 200,
@@ -4603,10 +4784,19 @@
         }
     }
 
+    function handleActionError(error, prefix = "操作失败") {
+        const message = error && error.message ? error.message : "未知错误";
+        showToast(`${prefix}：${message}`, true);
+    }
+
     function handleError(error) {
         const message = error && error.message ? error.message : "未知错误";
-        setConnection("error", "连接异常");
-        showToast(`刷新失败：${message}`, true);
+        if (error instanceof TypeError || /Failed to fetch|NetworkError|HTTP 5\d\d|authentication/i.test(message)) {
+            setConnection("error", "连接异常");
+            showToast(`连接异常：${message}`, true);
+        } else {
+            handleActionError(error);
+        }
     }
 
     function setConnection(status, text) {
@@ -4675,6 +4865,7 @@
         if (state.view === "qq") loadQq();
         if (state.view === "tv") loadTv();
         if (state.view === "proxy") loadHttpProxy();
+        if (state.view === "resources") loadHubEvents();
     });
     ui.settingsForm.addEventListener("input", () => {
         state.settingsDirty = true;
@@ -4957,8 +5148,42 @@
     ui.clearPhotos.addEventListener("click", clearCurrentPhotos);
     ui.closePhoto.addEventListener("click", closePhoto);
     ui.deletePhoto.addEventListener("click", deleteCurrentPhoto);
+    $("prevPhoto")?.addEventListener("click", () => navigatePhoto(-1));
+    $("nextPhoto")?.addEventListener("click", () => navigatePhoto(1));
     ui.photoLightbox.addEventListener("click", (event) => {
-        if (event.target === ui.photoLightbox || event.target === ui.photoPreview) closePhoto();
+        if (event.target === ui.photoLightbox) closePhoto();
+    });
+    ui.photoLightbox.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        closePhoto();
+    });
+    document.addEventListener("keydown", (event) => {
+        if (!state.currentPhoto) return;
+        if (event.key === "Escape") closePhoto();
+        else if (event.key === "ArrowLeft") navigatePhoto(-1);
+        else if (event.key === "ArrowRight") navigatePhoto(1);
+    });
+    document.querySelectorAll("[data-timeline-zoom]").forEach((button) => {
+        button.addEventListener("click", () => {
+            state.timelineZoom = Number(button.dataset.timelineZoom) || 86400;
+            document.querySelectorAll("[data-timeline-zoom]").forEach((b) => b.classList.toggle("active", b === button));
+            drawTimeline();
+        });
+    });
+    const stepRecord = (delta) => {
+        if (!state.records.length) return;
+        const idx = state.records.findIndex((r) => r.name === state.currentRecord);
+        const nextIdx = idx < 0 ? 0 : idx + delta;
+        if (nextIdx >= 0 && nextIdx < state.records.length) playRecord(state.records[nextIdx].name, 0);
+    };
+    $("prevRecordButton")?.addEventListener("click", () => stepRecord(-1));
+    $("nextRecordButton")?.addEventListener("click", () => stepRecord(1));
+    ui.player.addEventListener("ended", () => {
+        if (!state.currentRecord || !state.records.length) return;
+        const idx = state.records.findIndex((r) => r.name === state.currentRecord);
+        if (idx >= 0 && idx + 1 < state.records.length) {
+            playRecord(state.records[idx + 1].name, 0);
+        }
     });
     ui.dateSelect.addEventListener("change", async () => {
         stopRecordPlayback();
@@ -5149,7 +5374,11 @@
         if (target === "proxy") loadHttpProxy(true);
         if (target === "phone") loadRemoteRooms();
         if (target === "tv") loadTv(true);
-        if (target === "evaluation") window.CameraHubEvaluation?.refreshDevices();
+        if (target === "evaluation") {
+            loadScriptModule("/generated/evaluation.js?v=20261231-ui")
+                .then(() => window.CameraHubEvaluation?.refreshDevices())
+                .catch((error) => handleActionError(error, "加载评测组件失败"));
+        }
         if (target === "overview" || target === "resources") loadWorkbench();
         if (target === "resources") loadHubEvents();
         window.scrollTo({ top: 0, behavior: "auto" });
@@ -5167,6 +5396,12 @@
     ui.importBackupButton?.addEventListener("click", async () => {
         const file = ui.importBackupFile?.files?.[0];
         if (!file) return;
+        const ok = await askConfirm(
+            "确认导入备份",
+            `即将使用「${file.name}」覆盖当前 Hub 配置文件，操作后需重启生效。是否继续？`,
+            true,
+        );
+        if (!ok) return;
         try {
             const text = await file.text();
             const report = await api("/api/v1/backup/import", {
@@ -5179,17 +5414,25 @@
             showToast(`已恢复 ${count} 个配置，请重启生效`);
         } catch (error) {
             if (ui.backupStatus) ui.backupStatus.textContent = `导入失败：${error.message || error}`;
-            handleError(error);
+            handleActionError(error, "导入失败");
         }
     });
     ui.refreshEventsButton?.addEventListener("click", () => loadHubEvents());
     ui.clearEventsButton?.addEventListener("click", async () => {
+        const ok = await askConfirm("清空异常事件", "确定清空所有已记录的历史异常事件吗？此操作不可恢复。", true);
+        if (!ok) return;
         try {
             await api("/api/v1/events", { method: "DELETE" });
             await loadHubEvents();
             showToast("事件记录已清空");
         } catch (error) {
-            handleError(error);
+            handleActionError(error, "清空失败");
+        }
+    });
+    window.addEventListener("beforeunload", (event) => {
+        if (state.settingsDirty || state.voiceDirty || state.qqDirty || state.httpProxyDirty) {
+            event.preventDefault();
+            event.returnValue = "";
         }
     });
 
@@ -5215,20 +5458,34 @@
     requestAnimationFrame(resizeTimeline);
 
     updateLiveClock();
-    setInterval(updateLiveClock, 50);
-    setInterval(() => refreshAll(true), 10_000);
     setInterval(() => {
+        if (!document.hidden && state.view === "live") updateLiveClock();
+    }, 100);
+    setInterval(() => {
+        if (!document.hidden) refreshAll(true);
+    }, 10_000);
+    setInterval(() => {
+        if (document.hidden) return;
         if (state.view === "voice" || state.view === "aircon") loadVoice(true);
         if (state.view === "qq" && !state.qqDirty) loadQq(true);
         if (state.view === "ddns") loadDdns(true);
         if (state.view === "proxy" && !state.httpProxyDirty) loadHttpProxy(true);
         if (state.view === "phone") loadRemoteRooms();
         if (state.view === "tv") loadTv(true);
+        if (state.view === "resources") loadHubEvents();
     }, 5_000);
     setInterval(() => {
+        if (document.hidden) return;
         if ((state.view === "voice" || state.view === "aircon") && state.voiceAssetsInstalling) {
             loadVoiceAssets(true);
         }
     }, 1_000);
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+            refreshAll(true);
+            if (state.view === "resources") loadHubEvents();
+            if (state.view === "live") updateLiveClock();
+        }
+    });
     refreshAll(true);
 })();

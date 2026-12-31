@@ -140,6 +140,7 @@ pub struct ComponentManager {
     log_dir: PathBuf,
     voice_lib_dir: PathBuf,
     config: Config,
+    health_client: Option<reqwest::Client>,
     state: Mutex<ManagerState>,
     operations: BTreeMap<ComponentId, Mutex<()>>,
 }
@@ -188,6 +189,15 @@ impl ComponentManager {
                 (id, ManagedComponent::new(enabled && desired))
             })
             .collect();
+        let health_client = camera_hub::http_client::builder()
+            .ok()
+            .and_then(|builder| {
+                builder
+                    .connect_timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .ok()
+            });
         let manager = Arc::new(Self {
             enabled,
             executable: std::env::current_exe().context("定位 camera-hub 可执行文件")?,
@@ -195,6 +205,7 @@ impl ComponentManager {
             log_dir: config.log_dir.clone(),
             voice_lib_dir: config.voice_lib_dir.clone(),
             config: config.clone(),
+            health_client,
             state: Mutex::new(ManagerState {
                 shutting_down: false,
                 settings,
@@ -513,6 +524,7 @@ impl ComponentManager {
         if let Some(parent) = log_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        rotate_component_log(&log_path, 4 * 1024 * 1024);
         let stdout = OpenOptions::new()
             .create(true)
             .append(true)
@@ -640,12 +652,7 @@ impl ComponentManager {
     }
 
     async fn tts_health(&self) -> Option<Value> {
-        let client = camera_hub::http_client::builder()
-            .ok()?
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(3))
-            .build()
-            .ok()?;
+        let client = self.health_client.as_ref()?;
         let response = client
             .get(format!(
                 "{}/health",
@@ -667,15 +674,7 @@ impl ComponentManager {
         if !running {
             return false;
         }
-        let Ok(builder) = camera_hub::http_client::builder() else {
-            return false;
-        };
-        let Some(client) = builder
-            .connect_timeout(Duration::from_secs(1))
-            .timeout(Duration::from_secs(2))
-            .build()
-            .ok()
-        else {
+        let Some(client) = self.health_client.as_ref() else {
             return false;
         };
         client
@@ -683,6 +682,7 @@ impl ComponentManager {
                 "{}/health",
                 self.config.ir_url.trim_end_matches('/')
             ))
+            .timeout(Duration::from_secs(2))
             .send()
             .await
             .is_ok_and(|response| response.status().is_success())
@@ -892,6 +892,18 @@ fn epoch_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn rotate_component_log(path: &Path, max_bytes: u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    let _ = fs::remove_file(&backup);
+    let _ = fs::rename(path, &backup);
 }
 
 #[cfg(test)]

@@ -62,7 +62,7 @@ pub struct MoqLive {
     bind: String,
     frames: Arc<FrameHub>,
     origin: Option<moq_net::origin::Producer>,
-    certificates: Option<moq_native::tls::Certificates>,
+    certificates: Arc<Mutex<Option<moq_native::tls::Certificates>>>,
     auth_token: String,
     workers: AsyncMutex<BTreeMap<String, JoinHandle<()>>>,
     status: Arc<SharedStatus>,
@@ -77,7 +77,7 @@ impl MoqLive {
                 bind: config.moq_bind.to_string(),
                 frames,
                 origin: None,
-                certificates: None,
+                certificates: Arc::new(Mutex::new(None)),
                 auth_token: String::new(),
                 workers: AsyncMutex::new(BTreeMap::new()),
                 status,
@@ -85,49 +85,108 @@ impl MoqLive {
         }
 
         let origin = moq_net::Origin::random().produce();
-        let mut server_config = moq_native::ServerConfig::default();
-        server_config.bind = Some(config.moq_bind.to_string());
-        server_config.tls.cert = vec![config.tls_cert.clone()];
-        server_config.tls.key = vec![config.tls_key.clone()];
+        let certificates = Arc::new(Mutex::new(None));
+        let bind = config.moq_bind;
+        let tls_cert = config.tls_cert.clone();
+        let tls_key = config.tls_key.clone();
+        let auth_token = config.moq_auth_token.clone();
+        let task_status = status.clone();
+        let task_certs = certificates.clone();
+        let task_origin = origin.clone();
+        let task_auth = auth_token.clone();
 
-        let (certificates, server) = match server_config.init() {
-            Ok(server) => (Some(server.certificates()), Some(server)),
+        let try_start = |cert: &std::path::PathBuf, key: &std::path::PathBuf| {
+            let mut server_config = moq_native::ServerConfig::default();
+            server_config.bind = Some(bind.to_string());
+            server_config.tls.cert = vec![cert.clone()];
+            server_config.tls.key = vec![key.clone()];
+            server_config.init()
+        };
+
+        match try_start(&tls_cert, &tls_key) {
+            Ok(server) => {
+                *certificates
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(server.certificates());
+                let consumer = origin.consume();
+                status.running.store(true, Ordering::Release);
+                tokio::spawn(async move {
+                    info!(%bind, "camera-hub MoQ/WebTransport started");
+                    if let Err(error) = serve_authorized(server, consumer, task_auth).await {
+                        let message = format!("{error:#}");
+                        error!(error = %message, "camera-hub MoQ/WebTransport stopped");
+                        *task_status
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = message;
+                    }
+                    task_status.running.store(false, Ordering::Release);
+                });
+            }
             Err(error) => {
+                let message = format!("{error:#}");
+                warn!(error = %message, "camera-hub MoQ/WebTransport deferred until TLS certificate is ready");
                 *status
                     .last_error
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = format!("{error:#}");
-                (None, None)
+                    .unwrap_or_else(|error| error.into_inner()) = message;
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if !tls_cert.is_file() || !tls_key.is_file() {
+                            continue;
+                        }
+                        let mut server_config = moq_native::ServerConfig::default();
+                        server_config.bind = Some(bind.to_string());
+                        server_config.tls.cert = vec![tls_cert.clone()];
+                        server_config.tls.key = vec![tls_key.clone()];
+                        match server_config.init() {
+                            Ok(server) => {
+                                *task_certs
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner()) =
+                                    Some(server.certificates());
+                                task_status
+                                    .last_error
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .clear();
+                                task_status.running.store(true, Ordering::Release);
+                                info!(%bind, "camera-hub MoQ/WebTransport started after TLS retry");
+                                let consumer = task_origin.consume();
+                                if let Err(run_err) =
+                                    serve_authorized(server, consumer, task_auth.clone()).await
+                                {
+                                    let msg = format!("{run_err:#}");
+                                    error!(error = %msg, "camera-hub MoQ/WebTransport stopped");
+                                    *task_status
+                                        .last_error
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner()) = msg;
+                                }
+                                task_status.running.store(false, Ordering::Release);
+                                break;
+                            }
+                            Err(retry_err) => {
+                                *task_status
+                                    .last_error
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner()) =
+                                    format!("{retry_err:#}");
+                            }
+                        }
+                    }
+                });
             }
-        };
-
-        if let Some(server) = server {
-            let consumer = origin.consume();
-            let task_status = status.clone();
-            let bind = config.moq_bind;
-            let auth_token = config.moq_auth_token.clone();
-            status.running.store(true, Ordering::Release);
-            tokio::spawn(async move {
-                info!(%bind, "camera-hub MoQ/WebTransport started");
-                if let Err(error) = serve_authorized(server, consumer, auth_token).await {
-                    let message = format!("{error:#}");
-                    error!(error = %message, "camera-hub MoQ/WebTransport stopped");
-                    *task_status
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = message;
-                }
-                task_status.running.store(false, Ordering::Release);
-            });
         }
 
         Arc::new(Self {
             enabled: true,
-            bind: config.moq_bind.to_string(),
+            bind: bind.to_string(),
             frames,
             origin: Some(origin),
             certificates,
-            auth_token: config.moq_auth_token.clone(),
+            auth_token,
             workers: AsyncMutex::new(BTreeMap::new()),
             status,
         })
@@ -190,6 +249,8 @@ impl MoqLive {
             audio_frames: self.status.audio_frames.load(Ordering::Relaxed),
             fingerprints: self
                 .certificates
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
                 .map(moq_native::tls::Certificates::fingerprints)
                 .unwrap_or_default(),

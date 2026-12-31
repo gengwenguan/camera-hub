@@ -69,13 +69,14 @@ impl OpsAlertTracker {
     ) -> Vec<PendingAlert> {
         let mut conditions = Vec::<PendingAlert>::new();
 
-        // 1. Camera offline >60s or restart detected via first_seen_epoch change.
+        // 1. Camera offline >60s or restart detected via link_generation change.
         for device in devices {
             if device.online {
-                if let Some(prev_boot) = self
+                if let Some(prev_gen) = self
                     .seen_camera_boot
-                    .insert(device.device_id.clone(), device.first_seen_epoch)
-                    && prev_boot != device.first_seen_epoch
+                    .insert(device.device_id.clone(), device.link_generation)
+                    && prev_gen > 0
+                    && device.link_generation > prev_gen
                 {
                     conditions.push(PendingAlert {
                         key: format!("camera_restarted:{}", device.device_id),
@@ -205,7 +206,7 @@ impl OpsAlertTracker {
                 .last_sent
                 .get(&alert.key)
                 .is_none_or(|at| now.saturating_duration_since(*at) >= self.cooldown);
-            if (!was_active || cooled_down) && cooled_down {
+            if !was_active || cooled_down {
                 self.last_sent.insert(alert.key.clone(), now);
                 self.active_keys.insert(alert.key.clone());
                 emit.push(alert);
@@ -246,9 +247,11 @@ pub fn spawn(
         if unexpected_restart {
             let message = "camera-hub 上次未正常退出，已自动重新启动";
             let alerted = send_qq_best_effort(&state, message).await;
-            state
-                .events
-                .record("warn", "hub", "hub_unexpected_restart", message, alerted);
+            let events = state.events.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                events.record("warn", "hub", "hub_unexpected_restart", message, alerted);
+            })
+            .await;
         }
         let mut tracker = OpsAlertTracker::new(DEFAULT_COOLDOWN);
         loop {
@@ -256,8 +259,11 @@ pub fn spawn(
             let devices = state.devices().await;
             let phones = phone_probe.as_ref().map_or_else(Vec::new, |probe| probe());
             let certs = state.certificates.alert_candidates();
-            let battery = state.system.battery();
-            let disk = state.system.disk();
+            let system = state.system.clone();
+            let (battery, disk) =
+                tokio::task::spawn_blocking(move || (system.battery(), system.disk()))
+                    .await
+                    .unwrap_or_default();
             let now_epoch = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -273,13 +279,17 @@ pub fn spawn(
             );
             for alert in alerts {
                 let alerted = send_qq_best_effort(&state, &alert.message).await;
-                state.events.record(
-                    alert.severity,
-                    &alert.source,
-                    alert.kind,
-                    alert.message,
-                    alerted,
-                );
+                let events = state.events.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    events.record(
+                        alert.severity,
+                        &alert.source,
+                        alert.kind,
+                        alert.message,
+                        alerted,
+                    );
+                })
+                .await;
             }
         }
     })
@@ -319,6 +329,7 @@ mod tests {
             online: false,
             age_seconds,
             first_seen_epoch: 100,
+            link_generation: 1,
             remote: "[::1]:1".to_owned(),
             firmware: "0.1.0".to_owned(),
             ipv6: String::new(),
@@ -402,5 +413,36 @@ mod tests {
         clear_server_marker(&marker);
         assert!(!mark_server_start(&marker));
         clear_server_marker(&marker);
+    }
+
+    #[test]
+    fn camera_restarted_fires_on_generation_change_and_recovery_resets_alert() {
+        let mut tracker = OpsAlertTracker::new(Duration::from_secs(1800));
+        let t0 = Instant::now();
+        let ok_bat = BatteryStatus::default();
+        let ok_disk = DiskStatus::default();
+        let dev = |online: bool, age_seconds: u64, generation: u64| {
+            vec![DeviceSnapshot {
+                device_id: "v831cam".to_owned(),
+                online,
+                age_seconds,
+                first_seen_epoch: 100,
+                link_generation: generation,
+                remote: "[::1]:1".to_owned(),
+                firmware: "0.1.0".to_owned(),
+                ipv6: String::new(),
+            }]
+        };
+
+        assert!(tracker.evaluate(t0, 1000, &dev(true, 0, 1), &[], &[], &ok_bat, &ok_disk).is_empty());
+        let restarted = tracker.evaluate(t0 + Duration::from_secs(30), 1030, &dev(true, 0, 2), &[], &[], &ok_bat, &ok_disk);
+        assert!(restarted.iter().any(|a| a.kind == "camera_restarted"));
+
+        // Offline -> recover -> offline again inside cooldown should re-alert.
+        let off1 = tracker.evaluate(t0 + Duration::from_secs(60), 1060, &dev(false, 90, 2), &[], &[], &ok_bat, &ok_disk);
+        assert!(off1.iter().any(|a| a.kind == "camera_offline"));
+        assert!(tracker.evaluate(t0 + Duration::from_secs(90), 1090, &dev(true, 0, 2), &[], &[], &ok_bat, &ok_disk).is_empty());
+        let off2 = tracker.evaluate(t0 + Duration::from_secs(120), 1120, &dev(false, 90, 2), &[], &[], &ok_bat, &ok_disk);
+        assert!(off2.iter().any(|a| a.kind == "camera_offline"));
     }
 }

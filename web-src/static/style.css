@@ -1,15 +1,17 @@
 :root {
     color-scheme: dark;
-    --bg: #090b18;
-    --panel: rgba(20, 24, 50, 0.9);
-    --panel-strong: #171d3f;
-    --line: rgba(174, 181, 235, 0.16);
-    --text: #f3f4ff;
-    --muted: #99a1c7;
-    --accent: #a2adff;
-    --accent-strong: #7c8cff;
-    --danger: #fb7185;
-    --warning: #fbbf24;
+    --bg: #0b1118;
+    --panel: #121a24;
+    --panel-strong: #172230;
+    --line: rgba(148, 175, 205, 0.16);
+    --text: #edf4fb;
+    --muted: #93a7be;
+    --accent: #38c9b0;
+    --accent-strong: #23b099;
+    --ok: #3cd093;
+    --danger: #f06a76;
+    --warning: #ebb252;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --shadow: 0 24px 80px rgba(0, 0, 0, 0.32);
     font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI",
         "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -17,35 +19,42 @@
 
 /* The main console is scoped separately from the standalone login and voice studio. */
 .console {
-    --bg: #10151e;
-    --panel: #171e2a;
-    --panel-strong: #1c2533;
-    --line: #2a3547;
-    --text: #e7edf6;
-    --muted: #a5b1c3;
-    --accent: #9abfff;
-    --accent-strong: #78a8fa;
-    --sidebar: #131a24;
-    --field: #101722;
-    --danger-text: #ffb4bd;
+    --bg: #0b1118;
+    --panel: #121a24;
+    --panel-strong: #172230;
+    --line: rgba(148, 175, 205, 0.16);
+    --text: #edf4fb;
+    --muted: #93a7be;
+    --accent: #38c9b0;
+    --accent-strong: #23b099;
+    --sidebar: #0e151e;
+    --field: #0d141d;
+    --ok: #3cd093;
+    --warning: #ebb252;
+    --danger-text: #ff9da6;
+    --danger: #f06a76;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --shadow: none;
     color-scheme: dark;
     font-size: 14px;
     line-height: 1.55;
 }
 .console[data-theme="light"] {
-    --bg: #f5f7fb;
+    --bg: #f4f7fa;
     --panel: #ffffff;
-    --panel-strong: #f2f5fa;
-    --line: #dce3ed;
-    --text: #1d293b;
-    --muted: #56667e;
-    --accent: #235dc3;
-    --accent-strong: #2563eb;
+    --panel-strong: #eef3f8;
+    --line: #d7e1ec;
+    --text: #132230;
+    --muted: #53677c;
+    --accent: #0f8a77;
+    --accent-strong: #0a6f60;
     --sidebar: #ffffff;
     --field: #ffffff;
+    --ok: #107c55;
+    --warning: #b26d0b;
     --danger-text: #b4233b;
-    --danger: #c72e48;
+    --danger: #c83343;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     color-scheme: light;
 }
 
@@ -1421,18 +1430,18 @@ textarea:focus {
     width: 52px;
     height: 52px;
     justify-self: center;
-    border: 1px solid #8e4653;
+    border: 1px solid var(--danger);
     border-radius: 50%;
-    background: #28141b;
-    color: #ff8291;
+    background: color-mix(in srgb, var(--danger) 14%, var(--panel-strong));
+    color: var(--danger);
     font-size: 24px;
     cursor: pointer;
 }
 
 .aircon-power-button.active {
-    border-color: #49a36b;
-    background: #10241a;
-    color: #76dda0;
+    border-color: var(--ok);
+    background: color-mix(in srgb, var(--ok) 16%, var(--panel-strong));
+    color: var(--ok);
 }
 
 .aircon-power-button:disabled {
@@ -1467,9 +1476,9 @@ textarea:focus {
 
 .aircon-mode-controls .button.active,
 .aircon-eco-button.active {
-    border-color: #5e8b70;
-    background: #183126;
-    color: #9ae6b7;
+    border-color: var(--ok);
+    background: color-mix(in srgb, var(--ok) 16%, var(--panel-strong));
+    color: var(--ok);
 }
 
 .aircon-remote-secondary-controls {
@@ -1480,9 +1489,9 @@ textarea:focus {
 
 .aircon-timer-button.active,
 .aircon-timer-button[aria-expanded="true"] {
-    border-color: #89733e;
-    background: #28220f;
-    color: #e9cd75;
+    border-color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 16%, var(--panel-strong));
+    color: var(--warning);
 }
 
 .aircon-timer-panel {
@@ -1491,7 +1500,7 @@ textarea:focus {
     padding: 12px;
     border: 1px solid var(--line);
     border-radius: 6px;
-    background: #101423;
+    background: var(--panel-strong);
 }
 
 .aircon-timer-panel[hidden] {
@@ -1575,7 +1584,7 @@ textarea:focus {
 .aircon-verification-item .button {
     min-height: 28px;
     padding: 0 8px;
-    font-size: 9px;
+    font-size: 12px;
 }
 
 .aircon-verification-prompt {
@@ -1583,9 +1592,9 @@ textarea:focus {
     gap: 10px;
     margin-top: 12px;
     padding: 12px;
-    border: 1px solid #7b6a36;
-    border-radius: 6px;
-    background: #1c190e;
+    border: 1px solid var(--warning);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--warning) 10%, var(--panel-strong));
 }
 
 .aircon-verification-prompt[hidden] {
@@ -2772,7 +2781,7 @@ textarea:focus {
     padding: 16px;
     border: 1px solid var(--line);
     border-radius: 14px;
-    background: rgba(9, 11, 27, .72);
+    background: var(--panel-strong);
 }
 
 .timeline-heading {
@@ -2822,7 +2831,7 @@ textarea:focus {
     border-radius: 10px;
     outline: none;
     cursor: crosshair;
-    background: #080b1a;
+    background: var(--field, var(--bg));
 }
 
 #recordTimeline:focus-visible {
@@ -3434,10 +3443,90 @@ td.file-name {
 .console .muted { color: var(--muted); }
 .console[data-theme="light"] :is(.voice-success, .chip.active) { color: #08744d; }
 .console[data-theme="light"] .voice-failure { color: #b4233b; }
-.console[data-theme="light"] :is(.chip.offline, .chip) { color: var(--muted); }
+.console[data-theme="light"] .chip { color: var(--muted); }
+.console[data-theme="light"] .chip.offline { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
 .console[data-theme="light"] .chip.active { color: #08744d; }
-.console[data-theme="light"] .evaluation-table th,
-.console[data-theme="light"] .records-table th { background: var(--panel-strong); color: var(--muted); }
+.console[data-theme="light"] .evaluation-table th { background: var(--panel-strong); color: var(--muted); }
+/* Wave 2 unified layout & dialog fixes */
+.console .button-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.console .button-row > .button { display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.console .host-grid { grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); }
+.console .event-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px 14px;
+    align-items: center;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
+}
+.console .event-row:last-child { border-bottom: 0; }
+.console .event-sev {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    white-space: nowrap;
+}
+.console .event-sev.error { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.console .event-sev.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, var(--line)); background: color-mix(in srgb, var(--warning) 10%, transparent); }
+.console .event-sev.info { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.console .event-meta { color: var(--muted); font-size: 12px; font-family: var(--mono); white-space: nowrap; }
+.console .event-body strong { font-weight: 600; color: var(--text); margin-right: 6px; }
+.console .event-body span { color: var(--muted); }
+.console .timeline-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.console .timeline-zoom-bar { display: inline-flex; gap: 4px; }
+.console .timeline-zoom-bar .button { min-height: 30px; padding: 0 10px; font-size: 12px; }
+.console .timeline-zoom-bar .button.active { background: var(--accent); color: #061a16; border-color: transparent; }
+.console[data-theme="light"] .timeline-zoom-bar .button.active { color: #fff; }
+.console .evaluation-table-wrap { overflow-x: auto; }
+.console .evaluation-table { min-width: 0; width: 100%; font-size: 12px; }
+.console .evaluation-table :is(th, td) { padding: 8px 10px; white-space: nowrap; }
+.console .chip.warning { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, var(--line)); }
+.console dialog.photo-lightbox {
+    inset: 0;
+    margin: auto;
+    width: min(1080px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px);
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--panel);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.console dialog.photo-lightbox:not([open]) { display: none; }
+.console dialog.photo-lightbox::backdrop,
+.console dialog.confirm-dialog::backdrop { background: rgba(4, 8, 14, 0.78); backdrop-filter: blur(4px); }
+.console .photo-lightbox-top { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.console .photo-lightbox-caption { font-family: var(--mono); font-size: 13px; color: var(--text); }
+.console .photo-lightbox-counter { color: var(--muted); font-size: 12px; margin-right: auto; }
+.console .photo-lightbox-stage { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 0; }
+.console .photo-lightbox-stage img { max-width: 100%; max-height: 70vh; margin: 0 auto; border-radius: 8px; object-fit: contain; background: #020609; }
+.console .lightbox-nav { min-width: 40px; min-height: 56px; font-size: 24px; padding: 0; }
+.console dialog.confirm-dialog {
+    inset: 0;
+    margin: auto;
+    width: min(420px, calc(100vw - 32px));
+    padding: 22px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    color: var(--text);
+}
+.console dialog.confirm-dialog:not([open]) { display: none; }
+.console dialog.confirm-dialog h3 { margin: 0 0 10px; font-size: 16px; }
+.console dialog.confirm-dialog p { margin: 0 0 18px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.console .confirm-dialog-actions { display: flex; justify-content: flex-end; gap: 10px; }
+@media (max-width: 620px) {
+    .console .event-row { grid-template-columns: auto 1fr; }
+    .console .event-meta { grid-column: 1 / -1; }
+    .console .photo-lightbox-stage { grid-template-columns: 1fr; }
+    .console .lightbox-nav { min-height: 38px; }
+}
 .console :is(.aircon-remote, .aircon-verification-item, .voice-studio-policy > div, .photo-card, .record-player) { background: var(--panel-strong); }
 .console :is(.qq-curl-example code, .record-player > div) { color: var(--text); }
 .console :is(.aircon-verification-item, .aircon-verification-item strong, .aircon-remote-hint) { font-size: 12px; }

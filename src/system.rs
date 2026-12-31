@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -199,16 +199,22 @@ fn read_battery() -> BatteryStatus {
 }
 
 fn read_linux_battery() -> BatteryStatus {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+    read_linux_battery_from(Path::new("/sys/class/power_supply"))
+}
+
+fn read_linux_battery_from(root: &Path) -> BatteryStatus {
+    let Ok(entries) = fs::read_dir(root) else {
         return BatteryStatus::default();
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with("BAT") {
+        let dir = entry.path();
+        let is_battery_type = fs::read_to_string(dir.join("type"))
+            .is_ok_and(|text| text.trim().eq_ignore_ascii_case("battery"));
+        if !is_battery_type && !name.starts_with("BAT") && !name.eq_ignore_ascii_case("battery") {
             continue;
         }
-        let dir = entry.path();
         let percent = fs::read_to_string(dir.join("capacity"))
             .ok()
             .and_then(|text| text.trim().parse::<u8>().ok())
@@ -406,5 +412,27 @@ mod tests {
             idle: 740,
         };
         assert_eq!(cpu_percent(before, current), Some(60.0));
+    }
+
+    #[test]
+    fn reads_android_style_battery_node() {
+        let root = std::env::temp_dir().join(format!(
+            "camera-hub-battery-test-{}",
+            std::process::id()
+        ));
+        let bat = root.join("battery");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&bat).unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("capacity"), "87\n").unwrap();
+        fs::write(bat.join("temp"), "315\n").unwrap();
+        fs::write(bat.join("status"), "Charging\n").unwrap();
+        let status = read_linux_battery_from(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert!(status.valid);
+        assert_eq!(status.percent, Some(87));
+        assert_eq!(status.temperature_c, Some(31.5));
+        assert!(status.charging);
+        assert!(status.plugged);
     }
 }

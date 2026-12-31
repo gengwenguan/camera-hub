@@ -1,10 +1,25 @@
 package site.gwghome.camerahub
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.ConsumerIrManager
+import android.net.ConnectivityManager
+import android.os.BatteryManager
+import android.os.StatFs
+import android.text.format.Formatter
 import java.io.File
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.security.SecureRandom
 import java.util.UUID
+
+data class HostHealth(
+    val batteryPercent: Int?,
+    val charging: Boolean,
+    val tempC: Double?,
+    val freeStorage: String,
+)
 
 class EngineConfig(private val context: Context) {
     val root = File(context.filesDir, "engine")
@@ -12,6 +27,7 @@ class EngineConfig(private val context: Context) {
     // Separate stop/start generations: an old supervisor must never kill a new engine.
     val pidFile = File(root, "engine-${UUID.randomUUID()}.pid")
     private val preferences = context.getSharedPreferences("engine", Context.MODE_PRIVATE)
+    val hasCustomPassword: Boolean get() = preferences.getBoolean("password_custom", false)
     val password: String
         get() = preferences.getString("password", null) ?: run {
             val bytes = ByteArray(12).also { SecureRandom().nextBytes(it) }
@@ -31,7 +47,34 @@ class EngineConfig(private val context: Context) {
 
     fun savePassword(password: String) {
         require(password.length >= 5) { "密码至少需要 5 个字符" }
-        preferences.edit().putString("password", password).apply()
+        preferences.edit()
+            .putString("password", password)
+            .putBoolean("password_custom", true)
+            .apply()
+    }
+
+    fun accessUrls(ctx: Context = context): List<String> {
+        val currentPort = port
+        val lanV4 = mutableListOf<String>()
+        val globalV6 = mutableListOf<String>()
+        runCatching {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            val props = cm.activeNetwork?.let { cm.getLinkProperties(it) }
+            props?.linkAddresses?.forEach { linkAddr ->
+                val addr = linkAddr.address
+                val host = addr.hostAddress?.substringBefore('%').orEmpty()
+                if (host.isEmpty()) return@forEach
+                when (addr) {
+                    is Inet4Address -> if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        lanV4 += "http://$host:$currentPort"
+                    }
+                    is Inet6Address -> if ((addr.address[0].toInt() and 0xe0) == 0x20) {
+                        globalV6 += "http://[$host]:$currentPort"
+                    }
+                }
+            }
+        }
+        return (lanV4 + globalV6 + listOf("http://127.0.0.1:$currentPort")).distinct()
     }
 
     fun prepare(): ProcessBuilder {
@@ -94,6 +137,27 @@ class EngineConfig(private val context: Context) {
                 "CAMERA_HUB_AI_RUNTIME" to File(nativeDir, "libonnxruntime.so").path,
                 "CAMERA_HUB_AI_MODEL" to model.path,
             ))
+        }
+    }
+
+    companion object {
+        fun readHostHealth(context: Context): HostHealth {
+            val battery = runCatching {
+                context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            }.getOrNull()
+            val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else null
+            val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            val tempTenths = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?: Int.MIN_VALUE
+            val tempC = if (tempTenths != Int.MIN_VALUE) tempTenths / 10.0 else null
+            val free = runCatching {
+                Formatter.formatFileSize(context, StatFs(context.filesDir.path).availableBytes)
+            }.getOrDefault("--")
+            return HostHealth(pct, charging, tempC, free)
         }
     }
 }

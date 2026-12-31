@@ -53,6 +53,7 @@ pub struct DeviceSnapshot {
     pub online: bool,
     pub age_seconds: u64,
     pub first_seen_epoch: u64,
+    pub link_generation: u64,
     pub remote: String,
     pub firmware: String,
     pub ipv6: String,
@@ -200,7 +201,16 @@ impl AppState {
         }
     }
 
+    pub async fn has_device(&self, device_id: &str) -> bool {
+        self.devices.read().await.contains_key(device_id)
+    }
+
+    pub async fn device_count(&self) -> usize {
+        self.devices.read().await.len()
+    }
+
     pub async fn devices(&self) -> Vec<DeviceSnapshot> {
+        let links = self.links.read().await.clone();
         self.devices
             .read()
             .await
@@ -216,6 +226,7 @@ impl AppState {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs(),
+                    link_generation: links.get(device_id).copied().unwrap_or(0),
                     remote: entry.remote.to_string(),
                     firmware: entry.heartbeat.firmware.clone(),
                     ipv6: entry.heartbeat.ipv6.clone(),

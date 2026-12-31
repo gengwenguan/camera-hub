@@ -82,6 +82,7 @@ pub struct AiService {
     settings: Arc<HubSettingsStore>,
     data_dir: PathBuf,
     cleanup: Arc<Mutex<()>>,
+    snapshot_seq: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -119,6 +120,7 @@ impl AiService {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let cleanup = Arc::new(Mutex::new(()));
+        let snapshot_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let worker = AiConfig {
             runtime: config.ai_runtime.clone(),
             model: config.ai_model.clone(),
@@ -128,6 +130,7 @@ impl AiService {
         let thread_stop = stop.clone();
         let thread_settings = settings.clone();
         let thread_cleanup = cleanup.clone();
+        let thread_snapshot_seq = snapshot_seq.clone();
         let thread = Some(
             thread::Builder::new()
                 .name("camera-hub-ai".to_owned())
@@ -139,6 +142,7 @@ impl AiService {
                         system,
                         thread_status,
                         thread_cleanup,
+                        thread_snapshot_seq,
                         thread_stop,
                     )
                 })?,
@@ -148,9 +152,14 @@ impl AiService {
             settings,
             data_dir: config.data_dir.clone(),
             cleanup,
+            snapshot_seq,
             stop,
             thread,
         }))
+    }
+
+    pub fn snapshot_seq(&self) -> u64 {
+        self.snapshot_seq.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> AiStatus {
@@ -199,9 +208,19 @@ fn ai_loop(
     system: Arc<SystemMonitor>,
     status: Arc<Mutex<AiStatus>>,
     cleanup: Arc<Mutex<()>>,
+    snapshot_seq: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
 ) {
-    if let Err(error) = run_ai(config, settings, frames, system, status.clone(), cleanup, stop) {
+    if let Err(error) = run_ai(
+        config,
+        settings,
+        frames,
+        system,
+        status.clone(),
+        cleanup,
+        snapshot_seq,
+        stop,
+    ) {
         let mut current = status.lock().unwrap_or_else(|error| error.into_inner());
         current.running = false;
         current.available = false;
@@ -216,6 +235,7 @@ fn run_ai(
     system: Arc<SystemMonitor>,
     status: Arc<Mutex<AiStatus>>,
     cleanup: Arc<Mutex<()>>,
+    snapshot_seq: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     if !config.runtime.is_file() {
@@ -259,10 +279,15 @@ fn run_ai(
             current.persistent_decoder_restarts = decoder.restarts;
         }
         if !current_settings.ai_enabled {
+            decoder.clear();
             sleep_interruptible(&stop, Duration::from_millis(250));
             continue;
         }
-        for (device_id, keyframe) in frames.latest_keyframes() {
+        let keyframes = frames.latest_keyframes();
+        let active_devices: std::collections::BTreeSet<&str> =
+            keyframes.iter().map(|(id, _)| id.as_str()).collect();
+        decoder.retain_devices(&active_devices);
+        for (device_id, keyframe) in keyframes {
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -325,6 +350,7 @@ fn run_ai(
                 ) {
                     Ok(path) => {
                         snapshots.insert(device_id.clone(), Instant::now());
+                        snapshot_seq.fetch_add(1, Ordering::Release);
                         let snapshot_root = config.data_dir.join(&device_id).join("snapshot");
                         let _guard = cleanup.lock().unwrap_or_else(|error| error.into_inner());
                         if let Err(error) = clean_snapshot_root(
@@ -460,23 +486,45 @@ impl PersistentDecoderProcess {
     }
 
     fn decode_one(&mut self, access_unit: &[u8]) -> Result<Vec<u8>> {
-        // FFmpeg's raw h264 pipe holds 2 frames internally before emitting the first;
-        // prime the first IDR 3x so steady-state calls remain 1-in / 1-out.
-        let repeats = if self.primed { 1 } else { 3 };
-        for _ in 0..repeats {
+        let max_writes = if self.primed { 1 } else { 3 };
+        let mut frame = None;
+        for attempt in 0..max_writes {
             self.stdin
                 .write_all(access_unit)
                 .context("write H264 keyframe to persistent FFmpeg")?;
             self.stdin
                 .write_all(H264_AUD_NAL)
                 .context("write AUD delimiter to persistent FFmpeg")?;
+            self.stdin.flush().context("flush persistent FFmpeg stdin")?;
+            if self.primed {
+                break;
+            }
+            let wait = if attempt + 1 < max_writes {
+                Duration::from_millis(80)
+            } else {
+                DECODER_READ_TIMEOUT
+            };
+            match self.frames.recv_timeout(wait) {
+                Ok(result) => {
+                    frame = Some(result?);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if attempt + 1 < max_writes => continue,
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "persistent FFmpeg decode timeout: {error}"
+                    ));
+                }
+            }
         }
-        self.stdin.flush().context("flush persistent FFmpeg stdin")?;
         self.primed = true;
-        let mut frame = self
-            .frames
-            .recv_timeout(DECODER_READ_TIMEOUT)
-            .map_err(|error| anyhow::anyhow!("persistent FFmpeg decode timeout: {error}"))??;
+        let mut frame = match frame {
+            Some(first) => first,
+            None => self
+                .frames
+                .recv_timeout(DECODER_READ_TIMEOUT)
+                .map_err(|error| anyhow::anyhow!("persistent FFmpeg decode timeout: {error}"))??,
+        };
         while let Ok(Ok(newer)) = self.frames.try_recv() {
             frame = newer;
         }
@@ -498,6 +546,13 @@ struct PersistentH264Decoder {
 }
 
 impl PersistentH264Decoder {
+    fn clear(&mut self) {
+        self.processes.clear();
+    }
+
+    fn retain_devices(&mut self, active: &std::collections::BTreeSet<&str>) {
+        self.processes.retain(|id, _| active.contains(id.as_str()));
+    }
     fn decode(&mut self, device_id: &str, access_unit: &[u8], geom: FrameGeometry) -> Result<Vec<u8>> {
         if self
             .processes
@@ -555,15 +610,16 @@ fn decode_h264_oneshot(access_unit: &[u8], geom: FrameGeometry) -> Result<Vec<u8
         .stderr(Stdio::piped())
         .spawn()
         .context("start FFmpeg AI decoder")?;
-    child
-        .stdin
-        .take()
-        .context("open FFmpeg AI stdin")?
-        .write_all(access_unit)
-        .context("write H264 keyframe to FFmpeg")?;
+    let mut stdin = child.stdin.take().context("open FFmpeg AI stdin")?;
+    let payload = access_unit.to_vec();
+    let writer = thread::spawn(move || -> std::io::Result<()> {
+        stdin.write_all(&payload)?;
+        stdin.flush()
+    });
     let output = child
         .wait_with_output()
         .context("wait for FFmpeg AI decoder")?;
+    let _ = writer.join();
     if !output.status.success() {
         bail!(
             "FFmpeg AI decode failed: {}",

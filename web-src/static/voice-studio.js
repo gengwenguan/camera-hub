@@ -4,9 +4,19 @@
     const $ = (id) => document.getElementById(id);
     const ui = {
         serviceStatus: $("serviceStatus"),
+        bootstrapError: $("bootstrapError"),
+        bootstrapErrorText: $("bootstrapErrorText"),
+        retrySession: $("retrySession"),
+        enrolledBanner: $("enrolledBanner"),
+        sessionExpiryHint: $("sessionExpiryHint"),
+        reRecordButton: $("reRecordButton"),
+        resetSessionButton: $("resetSessionButton"),
         recordSection: $("recordSection"),
         referencePrompt: $("referencePrompt"),
         voiceConsent: $("voiceConsent"),
+        recordMeterWrap: $("recordMeterWrap"),
+        recordTimer: $("recordTimer"),
+        recordMeterBar: $("recordMeterBar"),
         startRecording: $("startRecording"),
         stopRecording: $("stopRecording"),
         referencePreview: $("referencePreview"),
@@ -15,6 +25,7 @@
         synthesisForm: $("synthesisForm"),
         synthesisText: $("synthesisText"),
         textCount: $("textCount"),
+        cancelSynthesis: $("cancelSynthesis"),
         generateVoice: $("generateVoice"),
         synthesisStatus: $("synthesisStatus"),
         result: $("result"),
@@ -29,6 +40,12 @@
         stream: null,
         chunks: [],
         recordTimer: 0,
+        recordTickTimer: 0,
+        recordStartedAt: 0,
+        meterCtx: null,
+        meterRaf: 0,
+        synthAbort: null,
+        synthTickTimer: 0,
         referenceUrl: "",
         resultUrl: "",
         sessionPending: false,
@@ -65,6 +82,12 @@
         return body;
     }
 
+    function updateExpiryHint() {
+        if (!ui.sessionExpiryHint || !state.expiresEpoch) return;
+        const leftHours = Math.max(0, Math.round((state.expiresEpoch - Date.now() / 1000) / 3600));
+        ui.sessionExpiryHint.textContent = leftHours > 0 ? `当前会话约剩 ${leftHours} 小时有效` : "会话即将过期";
+    }
+
     function activateSession(token, prompt, expiresEpoch, enrolled = false) {
         state.sessionToken = token;
         state.expiresEpoch = expiresEpoch;
@@ -75,9 +98,13 @@
             expiresEpoch,
             enrolled,
         }));
+        ui.bootstrapError.hidden = true;
         ui.referencePrompt.textContent = prompt;
-        ui.recordSection.hidden = false;
+        ui.recordSection.hidden = enrolled;
+        ui.enrolledBanner.hidden = !enrolled;
         ui.synthesisSection.hidden = !enrolled;
+        ui.startRecording.textContent = enrolled ? "重新录制" : "开始录音";
+        updateExpiryHint();
         ui.serviceStatus.textContent = "会话已建立";
         ui.serviceStatus.className = "status active";
     }
@@ -85,6 +112,9 @@
     async function createAnonymousSession() {
         if (state.sessionPending) return;
         state.sessionPending = true;
+        ui.bootstrapError.hidden = true;
+        ui.serviceStatus.textContent = "正在建立会话";
+        ui.serviceStatus.className = "status";
         try {
             const response = await jsonApi("/api/v1/public/voice-studio/session", {
                 method: "POST",
@@ -97,7 +127,8 @@
         } catch (error) {
             ui.serviceStatus.textContent = "服务不可用";
             ui.serviceStatus.className = "status error";
-            setStatus(ui.recordStatus, error.message, true);
+            ui.bootstrapErrorText.textContent = `无法建立语音会话：${error.message}`;
+            ui.bootstrapError.hidden = false;
         } finally {
             state.sessionPending = false;
         }
@@ -162,8 +193,35 @@
             );
             recorder.start(250);
             state.recordingPending = false;
+            state.recordStartedAt = Date.now();
             setRecordingControls(true, true);
-            setStatus(ui.recordStatus, "正在录音，请完整朗读文稿");
+            ui.recordMeterWrap.hidden = false;
+            ui.recordTimer.textContent = "00:00 / 00:15";
+            setStatus(ui.recordStatus, "正在录音（建议至少 3 秒），请完整朗读文稿");
+            state.recordTickTimer = window.setInterval(() => {
+                const sec = Math.min(15, Math.floor((Date.now() - state.recordStartedAt) / 1000));
+                ui.recordTimer.textContent = `00:${String(sec).padStart(2, "0")} / 00:15`;
+                if (sec < 3) setStatus(ui.recordStatus, `请继续朗读（至少需 3 秒，已录 ${sec} 秒）`);
+                else setStatus(ui.recordStatus, "时长已达标，读完可点击「停止并录入」");
+            }, 250);
+            try {
+                const meterCtx = new AudioContext();
+                const src = meterCtx.createMediaStreamSource(stream);
+                const analyser = meterCtx.createAnalyser();
+                analyser.fftSize = 256;
+                src.connect(analyser);
+                const bins = new Uint8Array(analyser.frequencyBinCount);
+                state.meterCtx = meterCtx;
+                const drawMeter = () => {
+                    if (!state.recorder) return;
+                    analyser.getByteTimeDomainData(bins);
+                    let peak = 0;
+                    for (let i = 0; i < bins.length; i++) peak = Math.max(peak, Math.abs(bins[i] - 128));
+                    ui.recordMeterBar.style.width = `${Math.min(100, Math.round((peak / 64) * 100))}%`;
+                    state.meterRaf = requestAnimationFrame(drawMeter);
+                };
+                drawMeter();
+            } catch (_) {}
             state.recordTimer = window.setTimeout(stopRecording, 15_000);
         } catch (error) {
             stopTracks(stream);
@@ -175,7 +233,16 @@
 
     function stopRecording() {
         clearTimeout(state.recordTimer);
+        clearInterval(state.recordTickTimer);
+        cancelAnimationFrame(state.meterRaf);
         state.recordTimer = 0;
+        state.recordTickTimer = 0;
+        state.meterRaf = 0;
+        ui.recordMeterWrap.hidden = true;
+        if (state.meterCtx) {
+            state.meterCtx.close().catch(() => {});
+            state.meterCtx = null;
+        }
         if (state.recorder?.state === "recording") state.recorder.stop();
         setRecordingControls(true);
     }
@@ -209,7 +276,11 @@
                 expiresEpoch: state.expiresEpoch,
                 enrolled: true,
             }));
+            ui.recordSection.hidden = true;
+            ui.enrolledBanner.hidden = false;
             ui.synthesisSection.hidden = false;
+            ui.startRecording.textContent = "重新录制";
+            updateExpiryHint();
             setStatus(ui.recordStatus, "参考声音已录入，可以生成语音");
         } catch (error) {
             if (error.status === 401) {
@@ -229,16 +300,32 @@
 
     ui.synthesisForm.addEventListener("submit", async (event) => {
         event.preventDefault();
+        const text = ui.synthesisText.value.trim();
+        if (!text) {
+            setStatus(ui.synthesisStatus, "请输入需要合成的有效文字", true);
+            ui.synthesisText.focus();
+            return;
+        }
+        const abort = new AbortController();
+        state.synthAbort = abort;
+        const startedAt = Date.now();
         ui.generateVoice.disabled = true;
-        setStatus(ui.synthesisStatus, "正在生成，复杂设备可能需要较长时间");
+        ui.generateVoice.textContent = "生成中…";
+        ui.cancelSynthesis.hidden = false;
+        setStatus(ui.synthesisStatus, "正在生成（0 秒），复杂设备可能需要较长时间");
+        state.synthTickTimer = window.setInterval(() => {
+            const sec = Math.floor((Date.now() - startedAt) / 1000);
+            setStatus(ui.synthesisStatus, `正在生成（${sec} 秒），请耐心等待`);
+        }, 1000);
         try {
             const response = await fetch("/api/v1/public/voice-studio/synthesize", {
                 method: "POST",
                 cache: "no-store",
+                signal: abort.signal,
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     session_token: state.sessionToken,
-                    text: ui.synthesisText.value.trim(),
+                    text,
                 }),
             });
             if (!response.ok) {
@@ -249,18 +336,28 @@
             }
             const wav = await response.blob();
             replaceObjectUrl("resultUrl", wav, ui.resultAudio);
+            const now = new Date();
+            const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}${String(now.getSeconds()).padStart(2, "0")}`;
             ui.downloadWav.href = state.resultUrl;
+            ui.downloadWav.download = `voice-studio-${stamp}.wav`;
             ui.result.hidden = false;
             setStatus(ui.synthesisStatus, "生成完成");
         } catch (error) {
-            if (error.status === 401) {
+            if (error.name === "AbortError") {
+                setStatus(ui.synthesisStatus, "已取消本次生成");
+            } else if (error.status === 401) {
                 await recoverSession();
                 setStatus(ui.synthesisStatus, "会话已更新，请重新录入声音", true);
             } else {
                 setStatus(ui.synthesisStatus, error.message, true);
             }
         } finally {
+            clearInterval(state.synthTickTimer);
+            state.synthTickTimer = 0;
+            state.synthAbort = null;
+            ui.cancelSynthesis.hidden = true;
             ui.generateVoice.disabled = false;
+            ui.generateVoice.textContent = "生成语音";
         }
     });
 
@@ -327,9 +424,18 @@
 
     ui.startRecording.addEventListener("click", startRecording);
     ui.stopRecording.addEventListener("click", stopRecording);
-    ui.synthesisText.addEventListener("input", () => {
-        ui.textCount.textContent = `${Array.from(ui.synthesisText.value).length} / 120`;
+    ui.retrySession?.addEventListener("click", createAnonymousSession);
+    ui.reRecordButton?.addEventListener("click", () => {
+        ui.recordSection.hidden = false;
+        ui.recordSection.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
+    ui.resetSessionButton?.addEventListener("click", recoverSession);
+    ui.cancelSynthesis?.addEventListener("click", () => state.synthAbort?.abort());
+    const syncTextCount = () => {
+        ui.textCount.textContent = `${ui.synthesisText.value.length} / 120`;
+    };
+    ui.synthesisText.addEventListener("input", syncTextCount);
+    syncTextCount();
     window.addEventListener("pagehide", () => {
         clearTimeout(state.recordTimer);
         stopTracks();

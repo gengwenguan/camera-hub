@@ -5,7 +5,7 @@
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:statusBarColor">@color/canvas</item>
-        <item name="android:navigationBarColor">@color/ink</item>
+        <item name="android:navigationBarColor">@color/canvas</item>
         <item name="android:windowBackground">@color/canvas</item>
         <item name="android:colorControlNormal">@color/muted</item>
         <item name="android:textColorPrimary">@color/ink</item>
