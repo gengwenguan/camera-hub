@@ -75,7 +75,7 @@ def run(output):
             expect(page.locator("#screen")).to_be_visible()
             if mobile:
                 expect(page.locator("body")).to_have_class("focus-mode rotated-view")
-            back = page.locator('[data-global-action="BACK"]')
+            back = page.locator('.tool-button[data-global-action="BACK"]')
             expect(back).to_be_disabled() if legacy else expect(back).to_be_enabled()
 
             def gesture(points, cancel=None):
@@ -150,9 +150,10 @@ def run(output):
                 assert press["frameId"] == "fixture-frame"
             if not legacy:
                 if mobile:
+                    page.locator("#floatNavToggle").click()
                     page.locator("#restoreControls").click()
                 for name in ["BACK", "HOME", "RECENTS"]:
-                    page.locator(f'[data-global-action="{name}"]').click()
+                    page.locator(f'.tool-button[data-global-action="{name}"]').click()
                     count += 1
                     wait_count(count)
                     assert calls[-1]["path"] == "global"

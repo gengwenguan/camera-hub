@@ -296,7 +296,7 @@ function updateMediaSources(s) {
         select.value = wanted ?? "";
     }
     const hasAudio = s.catalog ? tracks.some(track => track.kind === "audio") : s.capabilities.audioSupported;
-    $("sound").disabled = (!s.audio && !hasAudio) || typeof AudioDecoder !== "function" ||
+    $("sound").disabled = $("quickSound").disabled = (!s.audio && !hasAudio) || typeof AudioDecoder !== "function" ||
         typeof AudioContext !== "function";
     if (!s.audio) $("audioStatus").textContent = hasAudio ? "声音可按需开启。" :
         wantsMoq(s) && s.moq && !s.catalog ? "正在读取媒体目录…" : "当前没有可播放的音频。";
@@ -570,6 +570,12 @@ function stopVideo(s) {
     s.video = null;
     $("videoTransportStatus").textContent = "—";
 }
+function setAudioPlaying(playing) {
+    for (const id of ["sound", "quickSound"]) {
+        $(id).textContent = playing ? "静音" : "开启声音";
+        $(id).setAttribute("aria-pressed", String(playing));
+    }
+}
 function stopAudio(s) {
     const audio = s.audio;
     s.audio = null;
@@ -579,8 +585,7 @@ function stopAudio(s) {
         audio.sources.forEach(source => { try { source.stop(); } catch {} source.disconnect(); });
         void audio.context.close();
     }
-    $("sound").textContent = "开启声音";
-    $("sound").setAttribute("aria-pressed", "false");
+    setAudioPlaying(false);
     $("audioTransportStatus").textContent = "—";
     if (current(s) && s.capabilities) updateMediaSources(s);
 }
@@ -611,23 +616,23 @@ function disconnect(text = "已断开。", clearTokens = true) {
     $("token").disabled = false;
     if (clearTokens) $("token").value = "";
     $("copyAiAccess").disabled = !(shared && validAccess(access));
-    for (const id of ["refresh", "disconnect", "sound", "quickSound", "quickRefresh"]) {
-        const el = $(id);
-        if (el) el.disabled = true;
-    }
-    $("quickSound")?.setAttribute("aria-pressed", "false");
-    if ($("quickSound")) $("quickSound").textContent = "静音";
-    if ($("quickRefresh")) $("quickRefresh").hidden = true;
+    for (const id of ["disconnect", "sound", "quickSound"]) $(id).disabled = true;
+    updateSnapshotButtons(null);
     for (const kind of ["video", "audio"]) $(`${kind}Source`).parentElement.hidden = true;
     setStatus(text);
     $("audioStatus").textContent = "";
     renderMetrics();
 }
+function updateSnapshotButtons(s) {
+    const visible = Boolean(s?.capabilities) && $("mode").value === "snapshot";
+    $("quickRefresh").hidden = !visible;
+    $("refresh").disabled = $("quickRefresh").disabled = !visible || s.snapshotBusy === s.modeEpoch;
+}
 async function snapshot(s) {
-    if (s.snapshotBusy || !current(s)) return;
+    if (!current(s) || s.snapshotBusy === s.modeEpoch) return;
     const modeEpoch = s.modeEpoch;
-    s.snapshotBusy = true;
-    $("refresh").disabled = true;
+    s.snapshotBusy = modeEpoch;
+    updateSnapshotButtons(s);
     clearPicture(s);
     try {
         const response = await request(s, "/screen/latest.jpg");
@@ -642,8 +647,10 @@ async function snapshot(s) {
     } catch (error) {
         if (current(s) && s.modeEpoch === modeEpoch) setStatus(error.message, true);
     } finally {
-        s.snapshotBusy = false;
-        if (current(s)) $("refresh").disabled = $("mode").value !== "snapshot";
+        if (current(s) && s.snapshotBusy === modeEpoch) {
+            s.snapshotBusy = null;
+            updateSnapshotButtons(s);
+        }
     }
 }
 async function video(s) {
@@ -767,7 +774,7 @@ async function setMode(s) {
     clearPicture(s);
     updateActions();
     resetMetrics(s);
-    $("refresh").disabled = $("mode").value !== "snapshot";
+    updateSnapshotButtons(s);
     feedback("");
     s.lastFrame = performance.now();
     setStatus($("mode").value === "snapshot" ? "正在获取截图…" : "正在接收中继视频…");
@@ -816,7 +823,8 @@ async function connect({ token, room }) {
         if (mediaTransport.value !== "auto" && wantsMoq(s)) void getMoq(s);
         updateMediaSources(s);
         s.watchdog = setInterval(() => {
-            if (s.video && !s.video.waitingCatalog && performance.now() - s.lastFrame > 6000) {
+            const drawTimeout = s.video?.failMoq ? MOQ_PLAY_STALL_MS : 6000;
+            if (s.video && !s.video.waitingCatalog && performance.now() - s.lastFrame > drawTimeout) {
                 if (s.video.failMoq) s.video.failMoq();
                 else {
                     stopVideo(s); clearPicture(s);
@@ -903,7 +911,7 @@ async function sendAction(s, name, fields, label) {
             headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
         if (!current(s)) return;
         feedback(result.status === "completed" ? `${label}已完成` : `${label}已受理，请确认画面。`);
-        if ($("mode").value === "snapshot" && !s.snapshotBusy) await snapshot(s);
+        if ($("mode").value === "snapshot") await snapshot(s);
     } catch (error) {
         if (current(s)) feedback(`${error.message}（未自动重发操作）`, true);
     } finally {
@@ -1007,8 +1015,7 @@ async function startAudio(s) {
     s.audio = a;
     const active = () => current(s) && s.audio === a;
     const fail = (error) => { if (active()) { stopAudio(s); $("audioStatus").textContent = `声音已停止：${error.message}`; } };
-    $("sound").textContent = "静音";
-    $("sound").setAttribute("aria-pressed", "true");
+    setAudioPlaying(true);
     try {
         await a.context.resume();
         if (!active()) return;

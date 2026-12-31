@@ -70,7 +70,12 @@ panic = "abort"
 strip = "symbols"
 
 [dev-dependencies]
+flate2 = "1"
 rcgen = "0.13.2"
+
+[build-dependencies]
+flate2 = "1"
+sha2 = "0.10"
 
 [patch.crates-io]
 # Upstream feature-only patch; provenance and removal criteria are in vendor/README.md.

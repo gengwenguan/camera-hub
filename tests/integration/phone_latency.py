@@ -130,9 +130,14 @@ def video_delay_and_cancellation(browser):
     assert 75 <= delayed - baseline <= 125, (baseline, delayed)
 
     page.wait_for_function("relayTest.clocks >= 2")
-    page.locator('[data-global-action="HOME"]').click()
+    page.locator('.tool-button[data-global-action="HOME"]').click()
     expect(page.locator("#action")).to_have_text("主屏已完成")
     assert len(actions) == 1 and actions[0]["action"] == "HOME"
+    # Clearing the one-line receipt must not invalidate an in-progress gesture.
+    before = page.locator("#screen").bounding_box()
+    expect(page.locator("#action")).to_have_text("", timeout=3500)
+    after = page.locator("#screen").bounding_box()
+    assert all(abs(after[k] - before[k]) <= 1 for k in ("x", "y", "width", "height"))
     page.locator("#openPanel").click()
     page.locator("#mode").select_option("snapshot")
     page.locator("#closePanel").click()
@@ -142,6 +147,32 @@ def video_delay_and_cancellation(browser):
     assert not errors, errors
     page.close()
     return baseline, delayed
+
+
+def snapshot_refresh_survives_mode_switch(browser):
+    page, errors, _ = start(browser, clock_supported=False)
+    held = []
+    def first_snapshot(route):
+        held.append(route)
+    page.route("**/screen/latest.jpg", first_snapshot, times=1)
+    page.locator("#openPanel").click()
+    mode = page.locator("#mode")
+    with page.expect_request("**/screen/latest.jpg"):
+        mode.select_option("snapshot")
+    expect(page.locator("#quickRefresh")).to_be_disabled()
+    mode.select_option("video")
+    expect(page.locator("#quickRefresh")).to_be_hidden()
+    mode.select_option("snapshot")
+    expect(page.locator("#screen")).to_be_visible()
+    expect(page.locator("#quickRefresh")).to_be_enabled()
+    held[0].fulfill(status=503, json={"code":"old_snapshot"})
+    page.locator("#closePanel").click()
+    with page.expect_response("**/screen/latest.jpg") as request:
+        page.locator("#quickRefresh").click()
+    assert request.value.status == 200
+    expect(page.locator("#screen")).to_be_visible()
+    assert not errors, errors
+    page.close()
 
 
 def legacy_video_unmeasured(browser):
@@ -163,6 +194,8 @@ if __name__ == "__main__":
         )
         baseline, delayed = video_delay_and_cancellation(browser)
         legacy_video_unmeasured(browser)
+        snapshot_refresh_survives_mode_switch(browser)
         browser.close()
     print(f"PASS video_delay_and_cancellation: {baseline} -> {delayed} ms, no probe blocks controls")
     print("PASS legacy_video_unmeasured")
+    print("PASS snapshot_refresh_survives_mode_switch")

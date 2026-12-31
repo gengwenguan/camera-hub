@@ -109,7 +109,7 @@ class Reassembly {
 export async function readVideoDatagrams(track, accept, lost, {repair = false} = {}) {
   // Count and time are separate bounds. Six frames can arrive in <100 ms
   // at 60 fps (or in one network burst), before a valid repair comes back.
-  // Keep the 200 ms deadline; a larger count does not add playout delay.
+  // Retaining more frame IDs does not extend an existing gap's deadline.
   const reassembly = new Reassembly(
     repair ? REPAIR_REASSEMBLY_MS : REASSEMBLY_MS,
     repair ? REPAIR_MAX_FRAMES : MAX_FRAMES,

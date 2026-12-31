@@ -88,6 +88,8 @@ def start(browser, blocked=False, datagrams=False, *, track_datagrams=None,
         elif path.endswith("/actions/global"):
             actions.append(route.request.post_data_json)
             route.fulfill(json={"status": "completed"})
+        elif path.endswith("/media/keyframe"):
+            route.fulfill(json={"ok": True})
         elif path == "/generated/relay-moq.js":
             route.fulfill(body=STUB.replace("__IDR__", IDR).replace("__OPUS__", OPUS),
                           content_type="application/javascript")
@@ -105,7 +107,7 @@ def start(browser, blocked=False, datagrams=False, *, track_datagrams=None,
 def blocked_udp_falls_back_without_blocking_home(browser):
     page, errors, tickets, actions = start(browser, blocked=True, datagrams=True)
     page.wait_for_function("viewerTest.opens === 1")
-    page.locator('[data-global-action="HOME"]').click()
+    page.locator('.tool-button[data-global-action="HOME"]').click()
     expect(page.locator("#action")).to_have_text("主屏已完成")
     assert len(actions) == 1 and actions[0]["action"] == "HOME"
     expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS（已从 MoQ 回退）", timeout=6500)
@@ -120,14 +122,23 @@ def audio_stays_on_moq_when_video_stalls(browser):
     expect(page.locator("#screen")).to_be_visible()
     assert page.locator("#videoTransportStatus").text_content() == "HTTPS" and tickets == []
     page.locator("#openPanel").click()
+    page.locator("details.advanced-transport summary").click()
     page.locator("#mediaTransport").select_option("moq")
     expect(page.locator("#videoTransportStatus")).to_have_text("MoQ")
     page.locator("#sound").click()
     expect(page.locator("#audioStatus")).to_have_text("正在播放手机声音")
     assert page.locator("#audioTransportStatus").text_content() == "MoQ"
     assert tickets == ["POST"] and page.evaluate("viewerTest.opens") == 1
-    page.evaluate("viewerTest.pauseVideo = true")
-    expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS（已从 MoQ 回退）", timeout=6500)
+    with page.expect_request("**/media/keyframe", timeout=5000):
+        page.evaluate("viewerTest.pauseVideo = true; viewerTest.pausedAt = performance.now()")
+    # A drawn frame can still recover during the ten-second MoQ grace period.
+    page.wait_for_function("performance.now() - viewerTest.pausedAt > 7500")
+    expect(page.locator("#videoTransportStatus")).to_have_text("MoQ")
+    packets = page.evaluate("viewerTest.pauseVideo = false; viewerTest.videoPackets")
+    page.wait_for_function("n => viewerTest.videoPackets > n + 2", arg=packets)
+    page.evaluate("viewerTest.pauseVideo = true; viewerTest.pausedAt = performance.now()")
+    expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS（已从 MoQ 回退）", timeout=12500)
+    assert page.evaluate("performance.now() - viewerTest.pausedAt") >= 9900
     assert page.locator("#audioTransportStatus").text_content() == "MoQ"
     page.wait_for_function("viewerTest.stops.includes('video')")
     assert page.evaluate("viewerTest.closes") == 0
@@ -142,12 +153,15 @@ def automatic_uses_datagram_and_allows_manual_https(browser):
     page, errors, tickets, _ = start(browser, datagrams=True)
     expect(page.locator("#screen")).to_be_visible()
     expect(page.locator("#videoTransportStatus")).to_have_text("MoQ Datagram")
+    page.locator("#quickSound").click()
+    expect(page.locator("#quickSound")).to_have_attribute("aria-pressed", "true")
     page.locator("#openPanel").click()
-    page.locator("#sound").click()
     expect(page.locator("#audioStatus")).to_have_text("正在播放手机声音")
     assert page.locator("#audioTransportStatus").text_content() == "MoQ Datagram"
     assert tickets == ["POST"] and page.evaluate("viewerTest.opens") == 1
     page.locator("#sound").click()
+    expect(page.locator("#quickSound")).to_have_attribute("aria-pressed", "false")
+    page.locator("details.advanced-transport summary").click()
     page.locator("#mediaTransport").select_option("https")
     expect(page.locator("#videoTransportStatus")).to_have_text("HTTPS")
     expect(page.locator("#screen")).to_be_visible()
@@ -190,6 +204,7 @@ def manual_datagram_selection_preserves_stream_only_rooms(browser):
     page, errors, _, _ = start(browser)
     expect(page.locator("#screen")).to_be_visible()
     page.locator("#openPanel").click()
+    page.locator("details.advanced-transport summary").click()
     page.locator("#mediaTransport").select_option("datagram")
     expect(page.locator("#videoTransportStatus")).to_have_text("MoQ")
     assert not errors, errors
